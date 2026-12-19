@@ -75,7 +75,7 @@ PhaseScope::~PhaseScope() { end(); }
 
 void phase_add(const char* name, double wall, double cpu, long minflt) {
     if (!g_verbose) return;
-    if (!stack_.empty()) recs[stack_.back()].leaf = false;
+    if (cpu >= 0 && !stack_.empty()) recs[stack_.back()].leaf = false;
     Rec r{name, (int)stack_.size(), 0, 0, wall, cpu, 0};
     r.minflt = minflt;
     recs.push_back(r);
@@ -109,6 +109,11 @@ void phase_report() {
     double serial = 0, top = 0;
     fprintf(stderr, "parsort: phase tree (wall s, cpu s, parallelism=cpu/wall, minor faults)\n");
     for (const Rec& r : recs) {
+        if (r.cpu < 0) {   // informational sub-measurement (time sums; not in serial_wall)
+            fprintf(stderr, "parsort: %*s%-*s time=%8.4f%s%s\n", 2 * r.depth, "", 30 - 2 * r.depth,
+                    r.name.c_str(), r.wall, r.threads.empty() ? "" : "  ", r.threads.c_str());
+            continue;
+        }
         double par = r.wall > 1e-9 ? r.cpu / r.wall : 0;
         fprintf(stderr, "parsort: %*s%-*s wall=%8.4f cpu=%8.4f par=%5.2f minflt=%ld%s%s\n",
                 2 * r.depth, "", 30 - 2 * r.depth, r.name.c_str(), r.wall, r.cpu, par, r.minflt,

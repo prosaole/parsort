@@ -5,6 +5,10 @@
 #include "phase.hpp"
 
 #include <algorithm>
+#include <omp.h>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -229,38 +233,152 @@ void Output::emit(const Line* lines, size_t n, int P) {
             if (start == n) return;
         }
     }
-    const size_t BLOCK = g_tiny_chunks ? 3 : (1u << 16);   // lines per block
-    if (n < 4 * BLOCK && !g_tiny_chunks) P = 1;
-    std::vector<std::vector<char>> blocks(P);
-    double aw = 0, ac = 0, ww = 0, wc = 0;
-    long af = 0;
-    for (size_t base = start; base < n; base += BLOCK * (size_t)P) {
-        double w0 = now_wall(), c0 = now_cpu();
-        long f0 = now_minflt();
-#pragma omp parallel for num_threads(P) schedule(static, 1)
-        for (int t = 0; t < P; ++t) {
-            size_t lo = std::min(n, base + (size_t)t * BLOCK), hi = std::min(n, lo + BLOCK);
-            std::vector<char>& b = blocks[t];
-            b.clear();
+    // Pipelined output: P worker threads copy consecutive segments of ~8 MiB
+    // of lines into output buffers (in parallel, buffers reused so they stay
+    // page-faulted); the calling thread only write()s finished segments in
+    // order.  Workers stay at most WINDOW segments ahead of the writer.
+    size_t sample = std::min<size_t>(n - start, 1000), sbytes = 0;
+    for (size_t i = start; i < start + sample; ++i) sbytes += lines[i].len + 1;
+    const size_t SEG_BYTES = g_tiny_chunks ? 16 : (size_t(8) << 20);
+    size_t K = std::max<size_t>(1, SEG_BYTES / std::max<size_t>(1, sbytes / std::max<size_t>(1, sample)));
+    if (g_tiny_chunks) K = 3;
+    const size_t nseg = (n - start + K - 1) / K;
+    if (nseg <= 1) P = 1;
+    const size_t WINDOW = (size_t)std::max(2, 2 * P);
+    struct Seg { fvec<char>* buf = nullptr; size_t len = 0; bool ready = false; };
+    std::vector<Seg> seg(nseg);
+    std::mutex mtx;
+    std::condition_variable cv_w, cv_r;
+    size_t written = 0;            // segments written so far
+    size_t next = 0;               // next segment to assemble
+    std::vector<fvec<char>*> pool;
+    double t_asm = 0, t_wait_w = 0;
+    auto worker = [&]() {
+        double my_asm = 0, my_wait = 0;
+        std::unique_lock<std::mutex> lk(mtx);
+        for (;;) {
+            double t0 = now_wall();
+            cv_w.wait(lk, [&] { return next >= nseg || next < written + WINDOW; });
+            my_wait += now_wall() - t0;
+            if (next >= nseg) break;
+            size_t i = next++;
+            fvec<char>* buf;
+            if (!pool.empty()) { buf = pool.back(); pool.pop_back(); }
+            else buf = new fvec<char>();          // kept until exit (pages stay touched)
+            lk.unlock();
+            t0 = now_wall();
+            size_t lo = start + i * K, hi = std::min(n, lo + K);
             size_t bytes = 0;
-            for (size_t i = lo; i < hi; ++i) bytes += lines[i].len + 1;
-            b.reserve(bytes);
-            for (size_t i = lo; i < hi; ++i) {
+            for (size_t j = lo; j < hi; ++j) bytes += lines[j].len + 1;
+            if (buf->size() < bytes) buf->resize(bytes);
+            char* o = buf->data();
+            for (size_t j = lo; j < hi; ++j) {
                 // -u keeps the first line of each run of equal lines.  The
                 // previous line is equal to the last kept one, so comparing
                 // with the predecessor is equivalent to GNU's saved_line.
-                if (unique && i > start && compare(lines[i], lines[i - 1]) == 0) continue;
-                b.insert(b.end(), lines[i].text, lines[i].text + lines[i].len);
-                b.push_back(eol);
+                if (unique && j > start && compare(lines[j], lines[j - 1]) == 0) continue;
+                memcpy(o, lines[j].text, lines[j].len);
+                o += lines[j].len;
+                *o++ = eol;
             }
+            my_asm += now_wall() - t0;
+            lk.lock();
+            seg[i].buf = buf;
+            seg[i].len = (size_t)(o - buf->data());
+            seg[i].ready = true;
+            cv_r.notify_one();
         }
-        double w1 = now_wall(), c1 = now_cpu();
-        aw += w1 - w0; ac += c1 - c0; af += now_minflt() - f0;
-        for (int t = 0; t < P; ++t) write_all(blocks[t].data(), blocks[t].size());
-        ww += now_wall() - w1; wc += now_cpu() - c1;
+        t_asm += my_asm;
+        t_wait_w += my_wait;
+    };
+    // Regular output file (not O_APPEND) and no -u: segment offsets are known
+    // from a parallel prefix sum of line lengths, so every worker pwrite()s its
+    // own segment at its own offset - no serial writer at all.  (Seeking in
+    // the output file is fine; only $TMPDIR is restricted to sequential I/O.)
+    {
+        struct stat st;
+        int fl = fcntl(fd_, F_GETFL);
+        off_t base_off = lseek(fd_, 0, SEEK_CUR);
+        const char* pw = getenv("PARSORT_PWRITE");
+        bool use_pwrite = !unique && fstat(fd_, &st) == 0 && S_ISREG(st.st_mode) && fl >= 0 &&
+                          !(fl & O_APPEND) && base_off >= 0 && !(pw && !strcmp(pw, "0")) && nseg > 1;
+        if (use_pwrite) {
+            double p0 = now_wall(), pc0 = now_cpu();
+            std::vector<size_t> sb(nseg + 1, 0);
+#pragma omp parallel for num_threads(P) schedule(static)
+            for (size_t i = 0; i < nseg; ++i) {
+                size_t lo = start + i * K, hi = std::min(n, lo + K), b = 0;
+                for (size_t j = lo; j < hi; ++j) b += lines[j].len + 1;
+                sb[i + 1] = b;
+            }
+            for (size_t i = 0; i < nseg; ++i) sb[i + 1] += sb[i];
+            std::vector<fvec<char>> bufs(P);
+            std::atomic<size_t> nexts{0};
+            std::atomic<bool> fail{false};
+            std::atomic<int> err{0};
+            std::vector<double> tt(P, 0);
+#pragma omp parallel num_threads(P)
+            {
+                int t = omp_get_thread_num();
+                double t0 = now_wall();
+                fvec<char>& buf = bufs[t];
+                for (size_t i; (i = nexts.fetch_add(1)) < nseg && !fail;) {
+                    size_t lo = start + i * K, hi = std::min(n, lo + K);
+                    size_t bytes = sb[i + 1] - sb[i];
+                    if (buf.size() < bytes) buf.resize(bytes);
+                    char* o = buf.data();
+                    for (size_t j = lo; j < hi; ++j) {
+                        memcpy(o, lines[j].text, lines[j].len);
+                        o += lines[j].len;
+                        *o++ = eol;
+                    }
+                    size_t done = 0;
+                    while (done < bytes) {
+                        ssize_t w = pwrite(fd_, buf.data() + done, bytes - done, base_off + (off_t)(sb[i] + done));
+                        if (w < 0 && errno == EINTR) continue;
+                        if (w < 0) { err = errno; fail = true; break; }
+                        done += (size_t)w;
+                    }
+                }
+                tt[t] = now_wall() - t0;
+            }
+            if (fail) die("write failed: %s: %s", name_, strerror(err.load()));
+            lseek(fd_, base_off + (off_t)sb[nseg], SEEK_SET);
+            phase_add("parallel pwrite (assemble + pwrite per thread)", now_wall() - p0, now_cpu() - pc0, 0);
+            phase_threads("parallel pwrite (assemble + pwrite per thread)", tt);
+            if (unique) save(lines[n - 1]);
+            return;
+        }
     }
-    phase_add("assemble blocks (parallel)", aw, ac, af);
-    phase_add("write() syscalls (serial)", ww, wc, 0);
+    double w0 = now_wall(), c0 = now_cpu();
+    std::vector<std::thread> th;
+    for (int t = 0; t < P; ++t) th.emplace_back(worker);
+    double t_write = 0, t_wait = 0;
+    for (size_t i = 0; i < nseg; ++i) {
+        fvec<char>* buf;
+        size_t len;
+        {
+            double t0 = now_wall();
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_r.wait(lk, [&] { return seg[i].ready; });
+            buf = seg[i].buf;
+            len = seg[i].len;
+            t_wait += now_wall() - t0;
+        }
+        double t0 = now_wall();
+        write_all(buf->data(), len);
+        t_write += now_wall() - t0;
+        std::lock_guard<std::mutex> lk(mtx);
+        pool.push_back(buf);
+        ++written;
+        cv_w.notify_all();
+    }
+    for (auto& t : th) t.join();
+    phase_add("output pipeline (assemble || write)", now_wall() - w0, now_cpu() - c0, 0);
+    phase_add("writer: write() syscalls", t_write, -1, 0);
+    phase_add("writer: wait for segments", t_wait, -1, 0);
+    phase_add("workers: assemble (sum)", t_asm, -1, 0);
+    phase_add("workers: wait for window (sum)", t_wait_w, -1, 0);
     if (unique) save(lines[n - 1]);
 }
 

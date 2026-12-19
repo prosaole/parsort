@@ -2,6 +2,7 @@
 # Differential test suite: parsort vs. GNU sort.
 # Usage: test/run-diff.sh PATH/TO/parsort [quick|full]
 set -u
+trap 'echo "interrupted" >&2; kill 0 2>/dev/null; exit 130' INT TERM
 P=$(readlink -f "${1:?usage: run-diff.sh PARSORT [quick|full]}")
 MODE=${2:-quick}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -23,9 +24,22 @@ else
 fi
 echo "reference: $SORT ($("$SORT" --version | head -1))"
 [ -n "${LOCPATH:-}" ] && echo "LOCPATH=$LOCPATH"
-STEP_TIMEOUT=${STEP_TIMEOUT:-300}     # seconds per test step; a hang is reported as FAIL
+STEP_TIMEOUT=${STEP_TIMEOUT:-300}
+RUN_DIFF_PID=$$
+# tmo SECONDS CMD...: timeout that keeps the terminal's process group (so that
+# Ctrl-C reaches the command); if the command was interrupted (exit 130/143),
+# stop the whole script as well (bash would otherwise carry on: it ignores its
+# own SIGINT when the foreground child exits normally).
+tmo() {
+    timeout --foreground "$@"
+    local r=$?
+    if [ $r -eq 130 ] || [ $r -eq 143 ]; then kill -TERM "$RUN_DIFF_PID" 2>/dev/null; fi
+    return $r
+}     # seconds per test step; a hang is reported as FAIL
 FAILDIR=${FAILDIR:-${TMPDIR:-/tmp}/parsort-fail}
-rm -rf "$FAILDIR"; mkdir -p "$FAILDIR"
+rm -rf "$FAILDIR" "$FAILDIR.tar.gz"; mkdir -p "$FAILDIR"
+# the whole log (with step time stamps and the PASS/FAIL summary) goes into the failure tarball
+exec > >(tee "$FAILDIR/run-diff.log") 2>&1
 LOCALES=${LOCALES:-C,C.UTF-8}
 T=$(mktemp -d "${TMPDIR:-/tmp}/parsort-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
@@ -38,8 +52,8 @@ bad()  { FAIL=$((FAIL+1)); echo "FAIL: $*"; }
 same() {
     local d=$1; shift
     local g p gr pr
-    g=$(LC_ALL=C timeout "$STEP_TIMEOUT" "$SORT" "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); gr=${PIPESTATUS[0]}
-    p=$(LC_ALL=C timeout "$STEP_TIMEOUT" "$P"    "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); pr=${PIPESTATUS[0]}
+    g=$(LC_ALL=C tmo "$STEP_TIMEOUT" "$SORT" "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); gr=${PIPESTATUS[0]}
+    p=$(LC_ALL=C tmo "$STEP_TIMEOUT" "$P"    "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); pr=${PIPESTATUS[0]}
     [ "$pr" = 124 ] && { bad "$d ($*) TIMEOUT after ${STEP_TIMEOUT}s (parsort hang?)"; return; }
     if [ "$g" = "$p" ] && [ "$gr" = "$pr" ]; then ok; else bad "$d ($*) gnu_rc=$gr parsort_rc=$pr"; fi
 }
@@ -92,20 +106,21 @@ done
 
 echo "$(date +%T) == randomised differential tests"
 if [ "$MODE" = full ]; then SEEDS="1 2 3 4 5 6 7 8 9 10"; CASES=2000; else SEEDS="1 2"; CASES=400; fi
+CF_REPEAT=${CF_REPEAT:-$([ "$MODE" = full ] && echo 20 || echo 5)}
 for s in $SEEDS; do
-    if timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES --seed $s \
+    if tmo $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES --seed $s \
             --locales "$LOCALES" ${EXTRA:+--extra "$EXTRA"} ${THREADS:+--threads "$THREADS"}; then ok; else bad "difftest seed $s"; fi
 done
 
 echo "$(date +%T) == parallel code paths forced on small inputs (PARSORT_TINY_CHUNKS=1)"
 for s in $SEEDS; do
-    if PARSORT_TINY_CHUNKS=1 timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES \
+    if PARSORT_TINY_CHUNKS=1 tmo $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES \
             --seed $((s + 100)) --locales "$LOCALES" --threads 1,2,3,4,7; then ok; else bad "difftest tiny seed $s"; fi
 done
 echo "$(date +%T) == external sort (small -S), -T, --batch-size, --compress-program"
 EXT_TMP=$T/exttmp; mkdir -p "$EXT_TMP/a" "$EXT_TMP/b" "$EXT_TMP/c"
 ZIP=""; for z in zstd gzip; do command -v $z >/dev/null 2>&1 && ZIP="$ZIP $z"; done
-EXTCASES=$((CASES / 2))
+EXTCASES=$([ "$MODE" = full ] && echo $((CASES / 2)) || echo $((CASES / 8)))
 i=0
 for ex in "-S 1K" "-S 300b" "-S 4K -T $EXT_TMP/a -T $EXT_TMP/b -T $EXT_TMP/c" \
           "-S 2K --batch-size 2" "B1:-S 3K --batch-size 2" "B1:-S 1K" \
@@ -114,13 +129,13 @@ for ex in "-S 1K" "-S 300b" "-S 4K -T $EXT_TMP/a -T $EXT_TMP/b -T $EXT_TMP/c" \
     envb=""
     case $ex in B1:*) envb="PARSORT_BUCKETS=1"; ex=${ex#B1:};; esac
     i=$((i + 1))
-    if env $envb TMPDIR="$EXT_TMP" timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" \
+    if tmo $((STEP_TIMEOUT * 4)) env $envb TMPDIR="$EXT_TMP" python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" \
             --keep "$FAILDIR/ext-$i" --cases $EXTCASES --seed $((300 + i)) --locales "$LOCALES" --extra "$ex"; then ok
     else bad "difftest external: $envb $ex"; fi
 done
 # no temporary files may be left behind
 left=$(find "$EXT_TMP" -type f | wc -l)
-[ "$left" -eq 0 ] && ok || bad "external sort left $left temporary files in $EXT_TMP"
+[ "$left" -eq 0 ] && ok || { bad "external sort left $left temporary files in $EXT_TMP"; find "$EXT_TMP" -type f -exec ls -la {} \; | head; }
 
 # sequential tmp I/O only: LD_PRELOAD shim logs seeks/pread/pwrite on tmp files
 SK=$T/seekcheck.so
@@ -140,9 +155,11 @@ if cc -shared -fPIC -O2 -o "$SK" "$HERE/seekcheck.c" -ldl 2>/dev/null; then
     done
     n=$( [ -f "$T/sk.log" ] && wc -l < "$T/sk.log" || echo 0)
     [ "$n" -eq 0 ] && ok || { bad "seeks in temporary files: $n (see $FAILDIR/seeks.log)"; cp "$T/sk.log" "$FAILDIR/seeks.log"; }
-    # positive control: the shim must see a pread on a file in that directory
-    cp "$T/sk.in" "$EXT_TMP/control"; rm -f "$T/sk.log"
-    SEEKCHECK_DIR="$EXT_TMP" SEEKCHECK_LOG="$T/sk.log" LD_PRELOAD="$SK" LC_ALL=C "$P" "$EXT_TMP/control" > /dev/null
+    # positive control: the shim must see the positioned writes (parallel
+    # pwrite) of a regular output file in that directory
+    rm -f "$T/sk.log"
+    SEEKCHECK_DIR="$EXT_TMP" SEEKCHECK_LOG="$T/sk.log" LD_PRELOAD="$SK" LC_ALL=C PARSORT_TINY_CHUNKS=1 \
+        "$P" --parallel=2 -o "$EXT_TMP/control" "$T/sk.in"
     [ -s "$T/sk.log" ] && ok || bad "seek-check shim does not work (positive control)"
     rm -f "$EXT_TMP/control"
 else
@@ -152,11 +169,21 @@ fi
 # failing / missing compressor: must fail (exit != 0) and leave no temporary files
 python3 -I "$HERE/gen.py" --lines 5000 --kind random20 --seed 4 > "$T/cf.in"
 for prog in "$HERE/compress-fail.sh" /nonexistent/compressor; do
-    TMPDIR="$EXT_TMP" timeout "$STEP_TIMEOUT" "$P" -S 2K --compress-program="$prog" "$T/cf.in" > /dev/null 2>&1; pr=$?
-    TMPDIR="$EXT_TMP" timeout "$STEP_TIMEOUT" "$SORT" -S 2K --compress-program="$prog" "$T/cf.in" > /dev/null 2>&1; gr=$?
+  # repeated: the outcome depends on timing (child exit vs. our writes)
+  for rep in $(seq 1 ${CF_REPEAT:-20}); do
+    TMPDIR="$EXT_TMP" tmo "$STEP_TIMEOUT" "$P" -S 2K --compress-program="$prog" "$T/cf.in" > /dev/null 2>&1; pr=$?
+    TMPDIR="$EXT_TMP" tmo "$STEP_TIMEOUT" "$SORT" -S 2K --compress-program="$prog" "$T/cf.in" > /dev/null 2>&1; gr=$?
     left=$(find "$EXT_TMP" -type f | wc -l)
     if [ "$pr" -ne 0 ] && [ "$gr" -ne 0 ] && [ "$left" -eq 0 ]; then ok
-    else bad "compressor $prog: parsort rc=$pr gnu rc=$gr, $left tmp files left"; fi
+    else bad "compressor $prog (try $rep): parsort rc=$pr gnu rc=$gr, $left tmp files left"; find "$EXT_TMP" -type f | head -3; fi
+    find "$EXT_TMP" -type f -delete
+  done
+done
+# the same with SIGPIPE ignored by the parent (inherited SIG_IGN)
+for rep in $(seq 1 10); do
+    (trap '' PIPE; TMPDIR="$EXT_TMP" "$P" -S 2K --compress-program=/nonexistent/compressor "$T/cf.in" > /dev/null 2>&1); pr=$?
+    left=$(find "$EXT_TMP" -type f | wc -l)
+    [ "$pr" -ne 0 ] && [ "$left" -eq 0 ] && ok || bad "missing compressor with SIGPIPE ignored (try $rep): rc=$pr, $left tmp files left"
     find "$EXT_TMP" -type f -delete
 done
 
@@ -172,6 +199,29 @@ kids=$(pgrep -f compress-slow.sh | wc -l)
 [ "$left" -eq 0 ] && [ "$kids" -eq 0 ] && ok || bad "after SIGTERM: $left tmp files, $kids compressor processes left"
 find "$EXT_TMP" -type f -delete
 
+# SIGKILL in the middle: temporary files are unlinked right after creation,
+# so even SIGKILL leaves nothing behind.  (SIGINT cannot be tested here:
+# background jobs of a non-interactive shell inherit SIGINT as ignored.)
+for sig in KILL HUP; do
+    TMPDIR="$EXT_TMP" "$P" -S 64K --compress-program="$HERE/compress-slow.sh" "$T/sig.in" > /dev/null 2>&1 &
+    pid=$!
+    sleep 1
+    kill -$sig $pid 2>/dev/null; wait $pid 2>/dev/null
+    sleep 0.3
+    left=$(find "$EXT_TMP" -type f | wc -l)
+    [ "$left" -eq 0 ] && ok || bad "after SIG$sig: $left tmp files left"
+    pkill -f compress-slow.sh 2>/dev/null
+    find "$EXT_TMP" -type f -delete
+done
+
+# lines of exactly the reader's block size (and multiples), with tiny blocks
+python3 -I -c 'import sys; sys.stdout.write("".join(("x"*(64*(i%4+1)) if i%3==0 else str(i))+"\n" for i in range(200)))' > "$T/blk.in"
+g=$(LC_ALL=C "$SORT" "$T/blk.in" | md5sum)
+p=$(PARSORT_TINY_CHUNKS=1 LC_ALL=C tmo "$STEP_TIMEOUT" "$P" "$T/blk.in" | md5sum)
+[ "$g" = "$p" ] && ok || bad "lines as long as the read block"
+p=$(PARSORT_TINY_CHUNKS=1 LC_ALL=C tmo "$STEP_TIMEOUT" "$P" < "$T/blk.in" | md5sum)
+[ "$g" = "$p" ] && ok || bad "lines as long as the read block (stdin)"
+
 # lines longer than -S, empty input files, missing final newline, low fd limit
 python3 -I -c 'import sys; sys.stdout.write("".join(("x"*20000 if i%7==0 else str(i*7919%1000))+"\n" for i in range(300)))' > "$T/long.in"
 printf 'b\na' > "$T/nonl.in"; : > "$T/empty.in"
@@ -183,19 +233,34 @@ for ex in "-S 1K" "-S 1K -u" "-S 1K -r -s -k1,1"; do
     [ "$g" = "$p" ] && ok || bad "long lines/empty/no-newline files ($ex)"
 done
 g=$(LC_ALL=C "$SORT" "$T/sig.in" | md5sum)
-p=$( (ulimit -n 20; TMPDIR="$EXT_TMP" PARSORT_BUCKETS=1 LC_ALL=C "$P" -S 32K "$T/sig.in") | md5sum)
-[ "$g" = "$p" ] && ok || bad "external sort with ulimit -n 20"
+for u in 20 64; do
+    for cp in "" "--compress-program=$HERE/compress-cat.sh"; do
+        for pb in "" 1; do
+            # shellcheck disable=SC2086
+            p=$( (ulimit -n $u; TMPDIR="$EXT_TMP" PARSORT_BUCKETS=$pb LC_ALL=C tmo "$STEP_TIMEOUT" "$P" -S 512K $cp "$T/sig.in") | md5sum)
+            [ "$g" = "$p" ] && ok || bad "external sort with ulimit -n $u $cp PARSORT_BUCKETS=$pb"
+        done
+    done
+done
+for i in $(seq 1 30); do LC_ALL=C "$SORT" "$T/cf.in" > "$T/m$i"; done
+g=$(LC_ALL=C "$SORT" -m "$T"/m[0-9]* | md5sum)
+for u in 20 64; do
+    p=$( (ulimit -n $u; TMPDIR="$EXT_TMP" LC_ALL=C tmo "$STEP_TIMEOUT" "$P" -m --batch-size 3 "$T"/m[0-9]*) | md5sum)
+    [ "$g" = "$p" ] && ok || bad "-m of 30 files with ulimit -n $u"
+done
+left=$(find "$EXT_TMP" -type f | wc -l)
+[ "$left" -eq 0 ] && ok || bad "$left temporary files left after the low-ulimit tests"
 
 echo "$(date +%T) == engine forced: normalized keys (PARSORT_ENGINE=keys) and comparator mode"
 for eng in keys compare; do
-    if PARSORT_ENGINE=$eng timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/engine-$eng" \
+    if PARSORT_ENGINE=$eng tmo $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/engine-$eng" \
             --cases $CASES --seed 201 --locales "$LOCALES" --threads 1,2,3; then ok; else bad "difftest engine=$eng"; fi
 done
 UNIT="$(dirname "$P")/unit_keyenc"
 if [ -x "$UNIT" ]; then
     echo "$(date +%T) == unit test: key encoding preserves GNU order"
     for loc in ${LOCALES//,/ }; do
-        if LC_ALL=$loc timeout "$STEP_TIMEOUT" "$UNIT" 1500 3; then ok; else bad "unit_keyenc $loc"; fi
+        if LC_ALL=$loc tmo "$STEP_TIMEOUT" "$UNIT" 1500 3; then ok; else bad "unit_keyenc $loc"; fi
     done
 fi
 # large inputs with several thread counts
@@ -210,9 +275,19 @@ done
 
 echo "------------------------------------------------------------"
 if [ "$FAIL" -ne 0 ]; then
-    { echo "reference: $SORT"; "$SORT" --version | head -1; uname -a; nproc; locale -a 2>/dev/null | head -50; } > "$FAILDIR/system-info.txt"
+    {
+        echo "parsort: $P"; "$P" --version 2>&1 | head -1
+        echo "git: $(cd "$HERE/.." && git log -1 --format='%H %cd' 2>/dev/null)"
+        (cd "$HERE/.." && git status --short 2>/dev/null)
+        echo "reference: $SORT"; "$SORT" --version | head -1
+        echo "mode: $MODE  LOCALES=$LOCALES  LOCPATH=${LOCPATH:-}  STEP_TIMEOUT=$STEP_TIMEOUT"
+        uname -a; nproc; free -m 2>/dev/null; locale -a 2>/dev/null | head -50
+    } > "$FAILDIR/system-info.txt" 2>&1
+    echo "PASSED: $PASS  FAILED: $FAIL" >> "$FAILDIR/system-info.txt"
+    sleep 0.2   # let tee flush the log
     tar czf "$FAILDIR.tar.gz" -C "$(dirname "$FAILDIR")" "$(basename "$FAILDIR")"
-    echo "Failing cases collected in: $FAILDIR.tar.gz  (please send this file)"
+    echo "Failing cases collected in: $FAILDIR.tar.gz  (please send this file; 'make upload' includes it)"
 fi
 echo "PASSED: $PASS  FAILED: $FAIL"
+if [ "$FAIL" -eq 0 ]; then rm -rf "$FAILDIR"; fi   # nothing to report: no directory, no tarball
 [ "$FAIL" -eq 0 ]

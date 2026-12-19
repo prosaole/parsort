@@ -4,6 +4,7 @@
 # conservative thresholds, so it is not flaky on a quiet machine.
 # Usage: test/scaling.sh PATH/TO/parsort [THREADS]
 set -u
+trap 'echo "interrupted" >&2; kill 0 2>/dev/null; exit 130' INT TERM
 export LC_ALL=C
 P=$(readlink -f "${1:?usage: scaling.sh PARSORT [THREADS]}")
 TH=${2:-2}

@@ -43,6 +43,7 @@ add_executable(parsort
   src/debug.cpp
   src/tmpfiles.cpp
   src/extsort.cpp
+  src/piperead.cpp
   src/keyenc.cpp
   src/engine.cpp
   src/gnulib/strnumcmp.c)

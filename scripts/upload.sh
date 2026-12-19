@@ -14,6 +14,14 @@ TMPIDX=$(mktemp); trap 'rm -f "$TMPIDX"' EXIT
 export GIT_INDEX_FILE=$TMPIDX
 if [ -n "$PARENT" ]; then git read-tree "$PARENT"; else git read-tree --empty; fi
 git update-index --add --cacheinfo 100644,"$BLOB","$(basename "$F")"
+# also the newest test-failure tarball, if any
+FT=${FAILDIR:-${TMPDIR:-/tmp}/parsort-fail}.tar.gz
+if [ -f "$FT" ]; then
+    FB=$(git hash-object -w "$FT")
+    FN="$(basename "${F%.tar.gz}")-test-failures.tar.gz"
+    git update-index --add --cacheinfo 100644,"$FB","$FN"
+    echo "including $FT as $FN"
+fi
 TREE=$(git write-tree)
 unset GIT_INDEX_FILE
 C=$(git commit-tree "$TREE" ${PARENT:+-p "$PARENT"} -m "debug upload: $(basename "$F")")

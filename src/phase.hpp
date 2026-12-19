@@ -27,6 +27,7 @@ private:
 };
 
 // Add a finished child phase with given wall/cpu (accumulated pieces).
+// cpu < 0: informational time sum (shown, not part of serial_wall).
 void phase_add(const char* name, double wall, double cpu, long minflt);
 
 // Per-thread wall times of a parallel loop (shown with PARSORT_VERBOSE=2).

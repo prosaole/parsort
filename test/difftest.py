@@ -16,6 +16,8 @@ import random
 import subprocess
 import sys
 import shlex
+WORK = None
+RUN_TIMEOUT = float(os.environ.get("DIFFTEST_TIMEOUT", "120"))
 
 MONTHS = ["Jan", "feb", "MAR", "apr", "May", "jun", "JUL", "aug", "Sep", "oct",
           "Nov", "dec", "janx", "  Mar", "xyz"]
@@ -161,9 +163,9 @@ def run(prog, args, data, env, path=None):
     cmd = [prog] + args + (path if isinstance(path, list) else ([path] if path else []))
     try:
         p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=env, timeout=120)
+                           env=env, timeout=RUN_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return 124, b"", b"TIMEOUT after 120s"
+        return 124, b"", b"TIMEOUT"
     return p.returncode, p.stdout, p.stderr
 
 
@@ -192,7 +194,11 @@ def main():
     locales = a.locales.split(",")
     threads = [t for t in a.threads.split(",") if t]
     extra = shlex.split(a.extra)
-    os.makedirs(a.keep, exist_ok=True)
+    import shutil
+    import tempfile
+    global WORK
+    work = tempfile.mkdtemp(prefix="parsort-difftest-")   # removed at the end
+    WORK = work
     fails = 0
     stats = {"pass": 0, "fail": 0, "err-both": 0}
     for case in range(a.cases):
@@ -222,8 +228,9 @@ def main():
             for c in cuts + [len(parts)]:
                 chunks.append(eol.join(parts[prev:c]))
                 prev = c
-            tdir = os.path.join(a.keep, "work")
-            os.makedirs(tdir, exist_ok=True)
+            tdir = work
+            for old in os.listdir(tdir):
+                os.unlink(os.path.join(tdir, old))
             files = []
             merge = mode < 0.12
             for fi, ch in enumerate(chunks):
@@ -252,27 +259,70 @@ def main():
             continue
         stats["fail"] += 1
         fails += 1
-        base = os.path.join(a.keep, "case-%d" % case)
-        with open(base + ".in", "wb") as f:
+        # everything needed to understand and reproduce the failure
+        d = os.path.join(a.keep, "case-%d" % case)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "stdin"), "wb") as f:
             f.write(data)
+        fnames = []
         if files:
-            import shutil
             for fi, fn in enumerate(files):
-                shutil.copy(fn, base + ".file%d" % fi)
-        with open(base + ".args", "w") as f:
-            f.write(" ".join(shlex.quote(x) for x in args) + "\n")
-        with open(base + ".env", "w") as f:
-            f.write("LC_ALL=%s\n" % loc)
-        print("FAIL case %d: LC_ALL=%s sort %s  (gnu rc=%d, parsort rc=%d)  -> %s.*" %
-              (case, loc, " ".join(shlex.quote(x) for x in args), g[0], p[0], base))
+                shutil.copy(fn, os.path.join(d, "in%d" % fi))
+                fnames.append("in%d" % fi)
+        LIM = 1 << 20
+        for nm, res in (("gnu", g), ("parsort", p)):
+            with open(os.path.join(d, nm + ".out"), "wb") as f:
+                f.write(res[1][:LIM])
+            with open(os.path.join(d, nm + ".err"), "wb") as f:
+                f.write(res[2][:LIM])
+            with open(os.path.join(d, nm + ".rc"), "w") as f:
+                f.write("%d\n" % res[0])
+        penv = {k: v for k, v in env.items()
+                if k.startswith("PARSORT_") or k in ("LC_ALL", "TMPDIR", "LOCPATH", "OMP_NUM_THREADS")}
+        envs = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in sorted(penv.items()))
+        q = lambda l: " ".join(shlex.quote(x) for x in l)
+        inp = q(fnames) if files else "< stdin"
+        with open(os.path.join(d, "repro.sh"), "w") as f:
+            f.write("#!/bin/sh\n# run from this directory; compares parsort with GNU sort\n"
+                    "PARSORT=${PARSORT:-parsort}; SORT=${SORT:-sort}\n"
+                    "env %s \"$PARSORT\" %s %s > parsort.now; echo \"parsort rc=$?\"\n"
+                    "env %s \"$SORT\" %s %s > gnu.now; echo \"gnu rc=$?\"\n"
+                    "cmp parsort.now gnu.now && echo SAME\n" % (envs, q(pargs), inp, envs, q(args), inp))
+        os.chmod(os.path.join(d, "repro.sh"), 0o755)
+        with open(os.path.join(d, "info.txt"), "w") as f:
+            f.write("gnu:     %s %s\nparsort: %s %s\nenv: %s\ngnu rc=%d parsort rc=%d\n" %
+                    (a.sort, q(args), a.parsort, q(pargs), envs, g[0], p[0]))
+            if env.get("TMPDIR"):
+                f.write("TMPDIR listing after the run (parsort* files, max 200):\n")
+                k = 0
+                for root, _, fs in os.walk(env["TMPDIR"]):
+                    for x in fs:
+                        if x.startswith("parsort") and k < 200:
+                            f.write("  %s\n" % os.path.join(root, x))
+                            k += 1
+        print("FAIL case %d: %s sort %s  (gnu rc=%d, parsort rc=%d)  -> %s/" %
+              (case, envs, q(args), g[0], p[0], d))
         if g[0] != p[0]:
             print("   gnu stderr: %r\n   par stderr: %r" % (g[2][:200], p[2][:200]))
         if fails >= a.max_fail:
             break
+    shutil.rmtree(work, ignore_errors=True)
     print("difftest: seed=%d cases=%d pass=%d fail=%d (both-error=%d)" %
           (a.seed, stats["pass"] + stats["fail"], stats["pass"], stats["fail"], stats["err-both"]))
     sys.exit(1 if stats["fail"] else 0)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # subprocess.run() kills the running child on KeyboardInterrupt; then
+        # die *by SIGINT* so that the calling shell stops too (bash ignores
+        # its own SIGINT if the child exits normally)
+        import shutil
+        import signal
+        if WORK:
+            shutil.rmtree(WORK, ignore_errors=True)
+        sys.stderr.write("difftest: interrupted\n")
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGINT)

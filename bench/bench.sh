@@ -15,6 +15,7 @@
 #
 # Every run is also checked: parsort output must be byte-identical to GNU sort.
 set -u
+trap 'echo "interrupted" >&2; kill 0 2>/dev/null; exit 130' INT TERM
 P=$(readlink -f "${1:?usage: bench.sh PARSORT [SIZE_MB] [THREADS...]}")
 SIZE_MB=${2:-500}
 shift 2 2>/dev/null || shift $#
