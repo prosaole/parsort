@@ -19,14 +19,23 @@ endif()
 find_package(Threads REQUIRED)
 find_package(OpenMP REQUIRED)
 
+file(GLOB TLX_SOURCES ${CMAKE_SOURCE_DIR}/third_party/parallel-string-sorting/tlx/tlx/*.cpp
+                      ${CMAKE_SOURCE_DIR}/third_party/parallel-string-sorting/tlx/tlx/*/*.cpp)
+add_library(tlx_min STATIC ${TLX_SOURCES})
+target_include_directories(tlx_min PUBLIC ${CMAKE_SOURCE_DIR}/third_party/parallel-string-sorting/tlx)
+target_compile_options(tlx_min PRIVATE -w)
+target_link_libraries(tlx_min PUBLIC Threads::Threads)
+
 add_executable(parsort
   src/main.cpp
   src/options.cpp
   src/compare.cpp
   src/io.cpp
+  src/keyenc.cpp
+  src/engine.cpp
   src/gnulib/strnumcmp.c)
 target_include_directories(parsort PRIVATE src)
-target_link_libraries(parsort PRIVATE Threads::Threads)
+target_link_libraries(parsort PRIVATE Threads::Threads tlx_min)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(parsort PRIVATE OpenMP::OpenMP_CXX)
 endif()
@@ -34,3 +43,10 @@ endif()
 enable_testing()
 add_test(NAME differential-quick
          COMMAND ${CMAKE_SOURCE_DIR}/test/run-diff.sh $<TARGET_FILE:parsort> quick)
+
+# unit test: normalized key encoding preserves GNU sort order
+add_executable(unit_keyenc test/unit_keyenc.cpp src/options.cpp src/compare.cpp
+               src/keyenc.cpp src/gnulib/strnumcmp.c)
+target_include_directories(unit_keyenc PRIVATE src)
+add_test(NAME unit-keyenc-C COMMAND ${CMAKE_COMMAND} -E env LC_ALL=C $<TARGET_FILE:unit_keyenc> 3000)
+add_test(NAME unit-keyenc-C.UTF-8 COMMAND ${CMAKE_COMMAND} -E env LC_ALL=C.UTF-8 $<TARGET_FILE:unit_keyenc> 3000)

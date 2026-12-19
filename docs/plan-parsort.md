@@ -1,11 +1,16 @@
 # Plan: parsort, en parallel GNU sort-erstatning
 
-> **Status (2026-12-19):** M0 er færdig. Byggede dele: en enkelttrådet reference-sti, der porterer
-> GNU sorts `compare()`/`keycompare()`, CMake-build og en byte-eksakt differentialtest mod GNU sort.
-> M1-delen "parallel I/O" er også bygget: parallel indlæsning og linjeopdeling, en stabil parallel
-> komparator-sort uden seriel slut-merge, og output, der samles parallelt og skrives sekventielt.
-> Den eksterne sti, PSS-integrationen og `--compress-program` er ikke bygget endnu.
-> Benchmarks køres manuelt på brugerens maskine (se README.md). Der er ingen adgang til `vb1`.
+> **Status (2026-12-19):**
+> * **Færdigt (alt grønt i differentialtesten mod GNU sort):**
+>   * M0: en enkelttrådet reference-sti, der porterer GNU sorts `compare()`/`keycompare()`.
+>   * Parallel I/O.
+>   * M2: PSS/tlx-motoren. Den har en zero-copy-sti i C-locale og nøgler, der sorteres med
+>     `memcmp`, for alle GNU-optioner undtagen `-V` og `-R`. Locale håndteres med `strxfrm`,
+>     og resultatet kontrolleres med `strcoll`, fordi glibcs `strxfrm` og `strcoll` kan være
+>     uenige. Komparatortilstanden er fallback.
+> * **Ikke bygget endnu:** ekstern sortering med bucket-filer, `-T` og `--compress-program`, samt
+>   parallel `-c`.
+> * Benchmarks køres manuelt på brugerens maskine (se README.md). Der er ingen adgang til `vb1`.
 
 *Udarbejdet 2026-12-19 på grundlag af `3f772936-til-claude.zip`. Revideret efter brugerens
 instruks: Timo Bingmanns parallel-string-sorting (PSS) skal være sorteringsmotoren. Revideret

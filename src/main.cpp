@@ -6,7 +6,7 @@
 #include "compare.hpp"
 #include "options.hpp"
 #include "io.hpp"
-#include "psort.hpp"
+#include "engine.hpp"
 #include <omp.h>
 #include <thread>
 
@@ -54,6 +54,8 @@ static bool check_sorted(const std::vector<Line>& lines, const char* file_name, 
 }
 
 int main(int argc, char** argv) {
+    // OpenMP worker threads must not spin while pS5's own thread pool runs.
+    setenv("OMP_WAIT_POLICY", "passive", 0);
     set_program_name(argv[0]);
     setlocale(LC_ALL, "");
     g_cfg.hard_LC_COLLATE = hard_locale(LC_COLLATE);
@@ -82,14 +84,16 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
+    double t0 = omp_get_wtime();
     InputData in;
     read_inputs(opt.files, in, P);   // checks all inputs readable (exit 2 otherwise)
 
-    // Comparator mode: stable parallel sort with the ported GNU compare().
-    // (Byte-key/PSS fast path follows in later milestones.)
-    parallel_stable_sort(in.lines.data(), in.lines.size(),
-                         [](const Line& a, const Line& b) { return compare(a, b); }, P);
-
+    double t1 = omp_get_wtime();
+    const char* engine = sort_lines(in, P);
+    double t2 = omp_get_wtime();
     write_output(in.lines, opt.outfile, P);
+    if (getenv("PARSORT_VERBOSE"))
+        fprintf(stderr, "parsort: engine=%s threads=%d lines=%zu read=%.3fs sort=%.3fs write=%.3fs\n",
+                engine, P, in.lines.size(), t1 - t0, t2 - t1, omp_get_wtime() - t2);
     return 0;
 }

@@ -1417,11 +1417,15 @@ void PS5Context<Parameters>::enqueue(
 // Externally Callable Sorting Methods
 
 //! Main Parallel Sample Sort Function. See below for more convenient wrappers.
+//! parsort patch: thread count for pS5 (0 = hardware_concurrency()).
+inline size_t& ps5_num_threads() { static size_t n = 0; return n; }
+
 template <typename PS5Parameters, typename StringPtr>
 void parallel_sample_sort_base(const StringPtr& strptr, size_t depth) {
 
     using Context = PS5Context<PS5Parameters>;
-    Context ctx(std::thread::hardware_concurrency());
+    Context ctx(ps5_num_threads() ? ps5_num_threads()
+                : std::thread::hardware_concurrency());
     ctx.total_size = strptr.size();
     ctx.rest_size = strptr.size();
     ctx.num_threads = ctx.threads_.size();

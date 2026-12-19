@@ -21,7 +21,26 @@ men som skalerer med antallet af CPU'er uden en seriel slut-merge. Hele planen s
 | M0: GNU sort-semantik (port af `compare()`/`keycompare()`, `begfield`/`limfield`, `-k -t -n -g -h -M -V -R -f -d -i -b -r -s -u -z -c -C -o -m`, `+POS`-syntaks, `--files0-from`, `--sort=`, sidste-instans-sammenligning, locale via `strcoll`/`xmemcoll0`) | **færdig, grøn** |
 | Byte-eksakt differentialtest mod GNU sort (fuzzing og målrettede tests) | **færdig, grøn** |
 | M1 (parallel I/O): parallel `pread` og linjeopdeling, stabil parallel sortering (multiway mergesort med eksakt, stabil opdeling og uden seriel slut-merge), output samlet parallelt og skrevet sekventielt | **færdig, grøn** |
-| PSS-motor (pS5/radix) med normaliserede nøgler, ekstern sortering (bucket-filer, `-T`, `--compress-program`) | ikke påbegyndt |
+| M2: PSS/tlx-motor (Bingmanns pS5 og sekventiel string radix/mkqs fra tlx) med zero-copy i C-locale og normaliserede, memcmp-sortérbare nøgler for `-k -t -n -g -h -M -f -d -i -b -r -s -u` og locale (`strxfrm`); komparatortilstand som fallback (`-V`, `-R`, NUL i locale-nøgler) | **færdig, grøn** |
+| Ekstern sortering (bucket-filer, `-T`, `--compress-program`) | ikke påbegyndt |
+
+### Motorer (vælges automatisk; `PARSORT_VERBOSE=1` viser valget og tid pr. fase)
+
+| Motor | Bruges når | Hvordan |
+|---|---|---|
+| `zero-copy` | C/POSIX-locale, ingen `-k` og ingen NUL i linjerne | Linjerne i inputbufferen er allerede C-strenge; tlx/PSS sorterer pointerne direkte |
+| `keys` | alle andre tilfælde, der kan kodes | Hver linje får en NUL-fri nøgle, der kan sorteres med `memcmp` (`src/keyenc.cpp`); nøglerne sorteres med tlx/PSS; input-indekset bagerst giver stabil rækkefølge |
+| `compare` | `-V`, `-R`, NUL i nøgler med locale-sortering, eller når glibcs `strxfrm` og `strcoll` er uenige | Stabil parallel multiway mergesort med den porterede GNU-`compare()` |
+
+Strengsortering med P > 4 tråde bruger pS5 (`tlx::sort_strings_parallel`). Med færre tråde
+sorteres P runs med den sekventielle tlx-sortering, og derefter laves en parallel multiway merge.
+Valget kan overstyres med `PARSORT_PSS=ps5|runs` og motoren med `PARSORT_ENGINE=keys|compare`
+(til test).
+
+I rigtige locales (fx en_US, da_DK) kan glibcs `strxfrm()` og `strcoll()` sortere forskelligt,
+fx `12,-nan` mod `12nan`. GNU sort bruger `strcoll`. Derfor kontrollerer parsort resultatet
+parallelt med `strcoll`, og ved uenighed sorteres der om i komparatortilstand. Resultatet er
+altid GNU-identisk; kun hastigheden falder i de tilfælde.
 
 Kendte afvigelser fra GNU sort:
 
@@ -30,7 +49,7 @@ Kendte afvigelser fra GNU sort:
 * `-m` sorterer i stedet for at merge. Resultatet er identisk, når input er sorteret, som `-m` forudsætter.
 * `-S`, `-T`, `--compress-program` og `--batch-size` accepteres, men alt sorteres foreløbig i RAM, så tmp-filer bruges ikke endnu.
 * Fejltekster begynder med `parsort:` og ikke `sort:`.
-* Hastighed: komparatortilstanden er i dag ca. 20–40 % langsommere end GNU sort pr. tråd. PSS-hurtigstien (M2 i planen) skal løse det.
+* Hastighed (2 vCPU, 63 MB / 3M linjer): C-locale er 2,7x hurtigere end GNU sort med 1 tråd og 1,9x med 2 tråde. I en_US.UTF-8 er parsort på niveau med GNU (strxfrm er dyrt). Komparatortilstanden (`-V`, `-R`) er ca. 20–40 % langsommere end GNU pr. tråd.
 
 ## Krav
 
@@ -86,6 +105,9 @@ PARSORT_TINY_CHUNKS=1 python3 -I test/difftest.py build/parsort --cases 2000 --t
 
 # via ctest
 cd build && ctest --output-on-failure
+
+# enhedstest: nøglekodningen bevarer GNU-ordenen (kør i flere locales)
+LC_ALL=C build/unit_keyenc 3000; LC_ALL=C.UTF-8 build/unit_keyenc 3000
 ```
 
 Fejlende cases gemmes i `/tmp/parsort-fail/case-N.{in,args,env}`. De kan genskabes sådan:

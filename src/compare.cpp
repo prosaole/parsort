@@ -193,7 +193,7 @@ static char traverse_raw_number(const char** number) {
     return max_digit;
 }
 
-static int find_unit_order(const char* number) {
+int find_unit_order(const char* number) {
     bool minus_sign = (*number == '-');
     const char* p = number + minus_sign;
     char max_digit = traverse_raw_number(&p);
@@ -211,7 +211,7 @@ static int human_numcompare(const char* a, const char* b) {
     return diff ? diff : strnumcmp(a, b, g_cfg.decimal_point, g_cfg.thousands_sep);
 }
 
-static int getmonth(const char* month) {
+int getmonth(const char* month) {
     size_t lo = 0, hi = 12;
     while (blanks[to_uchar(*month)]) month++;
     do {

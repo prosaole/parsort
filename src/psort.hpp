@@ -20,13 +20,16 @@
 namespace parsort {
 
 // CMP3(x, y) returns <0, 0, >0 (three-way comparison).
-template <typename T, typename Cmp3>
-void parallel_stable_sort(T* a, size_t n, Cmp3 cmp, int P) {
+// RUNSORT(first, last) sorts one run (stably w.r.t. CMP3) on the calling thread.
+template <typename T, typename Cmp3, typename RunSort>
+void parallel_sort_runs_merge(T* a, size_t n, Cmp3 cmp, RunSort runsort, int P,
+                              bool presorted_runs = false) {
+    // presorted_runs: the caller already sorted the P runs [n*k/P, n*(k+1)/P).
     auto less = [&](const T& x, const T& y) { return cmp(x, y) < 0; };
     const size_t MIN_PER_THREAD = g_tiny_chunks ? 1 : (1u << 13);
-    if (P > 1 && n / MIN_PER_THREAD < (size_t)P) P = (int)std::max<size_t>(1, n / MIN_PER_THREAD);
+    if (P > 1 && !presorted_runs && n / MIN_PER_THREAD < (size_t)P) P = (int)std::max<size_t>(1, n / MIN_PER_THREAD);
     if (P <= 1) {
-        std::stable_sort(a, a + n, less);
+        runsort(a, a + n);
         return;
     }
 
@@ -34,7 +37,8 @@ void parallel_stable_sort(T* a, size_t n, Cmp3 cmp, int P) {
     std::vector<size_t> rb(P + 1);
     for (int k = 0; k <= P; ++k) rb[k] = n * (size_t)k / (size_t)P;
 #pragma omp parallel for num_threads(P) schedule(static, 1)
-    for (int k = 0; k < P; ++k) std::stable_sort(a + rb[k], a + rb[k + 1], less);
+    for (int k = 0; k < P; ++k)
+        if (!presorted_runs) runsort(a + rb[k], a + rb[k + 1]);
 
     // tuple order: (value, run, index)
     struct Ref { int run; size_t idx; };
@@ -106,6 +110,14 @@ void parallel_stable_sort(T* a, size_t n, Cmp3 cmp, int P) {
 #pragma omp parallel for num_threads(P) schedule(static)
     for (int j = 0; j < P; ++j)
         std::copy(out.begin() + obeg[j], out.begin() + obeg[j + 1], a + obeg[j]);
+}
+
+
+
+template <typename T, typename Cmp3>
+void parallel_stable_sort(T* a, size_t n, Cmp3 cmp, int P) {
+    parallel_sort_runs_merge(a, n, cmp,
+        [&](T* f, T* l) { std::stable_sort(f, l, [&](const T& x, const T& y) { return cmp(x, y) < 0; }); }, P);
 }
 
 } // namespace parsort

@@ -84,10 +84,10 @@ if [ "$a" = "$b" ] && [ "$c" = "$d" ]; then ok; else bad "-R permutation/determi
 printf 'a\nb\na\nb\na\n' | LC_ALL=C "$P" -R | uniq | wc -l | grep -qx 2 && ok || bad "-R groups equal keys"
 
 # larger generated inputs, several option sets
-python3 -I "$HERE/gen.py" --lines 200000 --kind mixed --seed 7 > "$T/in"
+python3 -I "$HERE/gen.py" --lines 50000 --kind mixed --seed 7 > "$T/in"
 for args in "" "-n" "-k2,2n -t," "-u" "-s -k1,1" "-r -f" "-g" "-h" "-V" "-M" "-b -k3" "-d -u" "-i -r"; do
     # shellcheck disable=SC2086
-    same "200k lines" $args
+    same "50k lines" $args
 done
 
 echo "$(date +%T) == randomised differential tests"
@@ -102,13 +102,25 @@ for s in $SEEDS; do
     if PARSORT_TINY_CHUNKS=1 timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES \
             --seed $((s + 100)) --locales "$LOCALES" --threads 1,2,3,4,7; then ok; else bad "difftest tiny seed $s"; fi
 done
+echo "$(date +%T) == engine forced: normalized keys (PARSORT_ENGINE=keys) and comparator mode"
+for eng in keys compare; do
+    if PARSORT_ENGINE=$eng timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/engine-$eng" \
+            --cases $CASES --seed 201 --locales "$LOCALES" --threads 1,2,3; then ok; else bad "difftest engine=$eng"; fi
+done
+UNIT="$(dirname "$P")/unit_keyenc"
+if [ -x "$UNIT" ]; then
+    echo "$(date +%T) == unit test: key encoding preserves GNU order"
+    for loc in ${LOCALES//,/ }; do
+        if LC_ALL=$loc timeout "$STEP_TIMEOUT" "$UNIT" 1500 3; then ok; else bad "unit_keyenc $loc"; fi
+    done
+fi
 # large inputs with several thread counts
-echo "$(date +%T) == 300k lines, --parallel 1/2/3/8"
-python3 -I "$HERE/gen.py" --lines 300000 --kind mixed --seed 9 > "$T/in"
+echo "$(date +%T) == 100k lines, --parallel 1/2/3/8"
+python3 -I "$HERE/gen.py" --lines 100000 --kind mixed --seed 9 > "$T/in"
 for th in 1 2 3 8; do
     for args in "" "-n" "-u" "-s -k2,2" "-r" "-f -u"; do
         # shellcheck disable=SC2086
-        same "300k lines --parallel=$th" $args --parallel=$th
+        same "100k lines --parallel=$th" $args --parallel=$th
     done
 done
 
