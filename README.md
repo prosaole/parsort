@@ -50,6 +50,23 @@ Med sanitizers (til fejlsøgning):
 cmake -S . -B build-asan -DPARSORT_SANITIZE=ON && cmake --build build-asan -j
 ```
 
+## Fejlrapport: én fil til upload
+
+```sh
+make debug-info
+```
+
+Kommandoen laver `parsort-debug-<host>-<dato>.tar.gz` i repo-roden. Filen indeholder
+systeminfo, sort-version og locales, output fra `make test-quick` med timeouts samt stakspor ved
+hængninger og de fejlende testcases. Upload den fil.
+
+**Vigtigt:** testene kræver GNU coreutils `sort` som reference. Nogle distributioner (fx Ubuntu
+25.10) leverer uutils/rust-`sort` som standard. Testscriptet finder selv `gnusort`/`gsort` eller
+bruger `SORT=/sti/til/gnu/sort`. Uden GNU sort stopper det med en fejl.
+
+Private locales uden root: `make test-locales` bygger en_US og da_DK med `localedef` og bruger
+dem via `LOCPATH`.
+
 ## Test
 
 ```sh

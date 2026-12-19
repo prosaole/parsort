@@ -159,14 +159,20 @@ def rnd_args(r, nul_mode):
 
 def run(prog, args, data, env, path=None):
     cmd = [prog] + args + ([path] if path else [])
-    p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       env=env, timeout=60)
+    try:
+        p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env, timeout=120)
+    except subprocess.TimeoutExpired:
+        return 124, b"", b"TIMEOUT after 120s"
     return p.returncode, p.stdout, p.stderr
 
 
-def norm_stderr(err, progname):
-    # normalise program name prefix
-    return err.replace(progname.encode() + b":", b"PROG:")
+def norm_stderr(err, prog):
+    # normalise the program name prefix (GNU prints argv[0] as given)
+    for name in (prog, os.path.basename(prog)):
+        if err.startswith(name.encode() + b":"):
+            return b"PROG:" + err[len(name) + 1:]
+    return err
 
 
 def main():
@@ -206,7 +212,7 @@ def main():
         p = run(a.parsort, pargs, data, env)
         ok = (g[0] == p[0] and g[1] == p[1])
         if ok and g[0] == 1:   # -c disorder message must match too
-            ok = norm_stderr(g[2], os.path.basename(a.sort)) == norm_stderr(p[2], os.path.basename(a.parsort))
+            ok = norm_stderr(g[2], a.sort) == norm_stderr(p[2], a.parsort)
         if g[0] == 2 and p[0] == 2:
             stats["err-both"] += 1
         if ok:

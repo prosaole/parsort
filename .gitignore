@@ -3,3 +3,5 @@ build/
 /tmp/
 build-asan/
 /parsort
+parsort-debug-*.tar.gz
+build/

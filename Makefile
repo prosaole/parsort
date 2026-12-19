@@ -9,7 +9,10 @@ LOCALES  ?= $(shell { echo C; echo C.UTF-8; locale -a 2>/dev/null | grep -iE '^(
 TESTMODE ?= full
 BENCH_MB ?= 500
 
-.PHONY: all test test-quick bench clean
+.PHONY: debug-info all test test-quick test-locales locales bench clean
+
+# Locales compiled privately with localedef (no root needed), used via LOCPATH.
+LOCDIR   := $(CURDIR)/$(BUILD)/locale
 
 all:
 	cmake -S . -B $(BUILD) -DCMAKE_BUILD_TYPE=$(TYPE)
@@ -21,6 +24,19 @@ test: all
 
 test-quick: all
 	LOCALES=$(LOCALES) test/run-diff.sh $(PARSORT) quick
+
+locales:
+	mkdir -p $(LOCDIR)
+	for l in en_US da_DK; do \
+	  [ -d $(LOCDIR)/$$l.UTF-8 ] || localedef -i $$l -f UTF-8 $(LOCDIR)/$$l.UTF-8 || true; \
+	done
+
+# Test with private en_US/da_DK locales (both GNU sort and parsort see LOCPATH).
+test-locales: all locales
+	LOCPATH=$(LOCDIR) LOCALES=C,C.UTF-8,en_US.UTF-8,da_DK.UTF-8 test/run-diff.sh $(PARSORT) $(TESTMODE)
+
+debug-info: all
+	scripts/debug-info.sh $(PARSORT)
 
 bench: all
 	bench/bench.sh $(PARSORT) $(BENCH_MB)

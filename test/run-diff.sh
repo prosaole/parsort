@@ -5,7 +5,27 @@ set -u
 P=$(readlink -f "${1:?usage: run-diff.sh PARSORT [quick|full]}")
 MODE=${2:-quick}
 HERE=$(cd "$(dirname "$0")" && pwd)
-SORT=${SORT:-sort}
+# --- find a real GNU sort (some distros ship uutils/rust "sort" as default) ---
+is_gnu_sort() { "$1" --version 2>/dev/null | head -1 | grep -q 'GNU coreutils'; }
+if [ -n "${SORT:-}" ]; then
+    is_gnu_sort "$SORT" || { echo "ERROR: SORT=$SORT is not GNU coreutils sort:"; "$SORT" --version 2>&1 | head -2; exit 2; }
+else
+    SORT=""
+    for c in sort gnusort gsort /usr/bin/sort /bin/sort /usr/local/bin/gsort; do
+        if command -v "$c" >/dev/null 2>&1 && is_gnu_sort "$c"; then SORT=$(command -v "$c"); break; fi
+    done
+    if [ -z "$SORT" ]; then
+        echo "ERROR: no GNU coreutils sort found. 'sort --version' says:"; sort --version 2>&1 | head -2
+        echo "Install GNU coreutils (e.g. Ubuntu: apt install coreutils-from-gnu -> 'gnusort')"
+        echo "or point SORT=/path/to/gnu/sort."
+        exit 2
+    fi
+fi
+echo "reference: $SORT ($("$SORT" --version | head -1))"
+[ -n "${LOCPATH:-}" ] && echo "LOCPATH=$LOCPATH"
+STEP_TIMEOUT=${STEP_TIMEOUT:-300}     # seconds per test step; a hang is reported as FAIL
+FAILDIR=${FAILDIR:-${TMPDIR:-/tmp}/parsort-fail}
+rm -rf "$FAILDIR"; mkdir -p "$FAILDIR"
 LOCALES=${LOCALES:-C,C.UTF-8}
 T=$(mktemp -d "${TMPDIR:-/tmp}/parsort-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
@@ -18,12 +38,13 @@ bad()  { FAIL=$((FAIL+1)); echo "FAIL: $*"; }
 same() {
     local d=$1; shift
     local g p gr pr
-    g=$(LC_ALL=C "$SORT" "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); gr=${PIPESTATUS[0]}
-    p=$(LC_ALL=C "$P"    "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); pr=${PIPESTATUS[0]}
+    g=$(LC_ALL=C timeout "$STEP_TIMEOUT" "$SORT" "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); gr=${PIPESTATUS[0]}
+    p=$(LC_ALL=C timeout "$STEP_TIMEOUT" "$P"    "$@" < "$T/in" 2>/dev/null | od -An -tx1 | md5sum); pr=${PIPESTATUS[0]}
+    [ "$pr" = 124 ] && { bad "$d ($*) TIMEOUT after ${STEP_TIMEOUT}s (parsort hang?)"; return; }
     if [ "$g" = "$p" ] && [ "$gr" = "$pr" ]; then ok; else bad "$d ($*) gnu_rc=$gr parsort_rc=$pr"; fi
 }
 
-echo "== targeted tests"
+echo "$(date +%T) == targeted tests"
 printf 'b\nc\na\nb\n' > "$T/in"
 same "plain"
 same "multiple files"        "$T/in" "$T/in"
@@ -58,7 +79,7 @@ seq 1 2000 | sed 's/$/ x/' > "$T/r"; seq 1 500 >> "$T/r"
 head -c 4096 /dev/urandom > "$T/rs"
 a=$(LC_ALL=C "$P" -R --random-source="$T/rs" "$T/r" | md5sum)
 b=$(LC_ALL=C "$P" -R --random-source="$T/rs" "$T/r" | md5sum)
-c=$(LC_ALL=C "$P" -R "$T/r" | sort | md5sum); d=$(sort "$T/r" | md5sum)
+c=$(LC_ALL=C "$P" -R "$T/r" | LC_ALL=C "$SORT" | md5sum); d=$(LC_ALL=C "$SORT" "$T/r" | md5sum)
 if [ "$a" = "$b" ] && [ "$c" = "$d" ]; then ok; else bad "-R permutation/determinism"; fi
 printf 'a\nb\na\nb\na\n' | LC_ALL=C "$P" -R | uniq | wc -l | grep -qx 2 && ok || bad "-R groups equal keys"
 
@@ -69,19 +90,20 @@ for args in "" "-n" "-k2,2n -t," "-u" "-s -k1,1" "-r -f" "-g" "-h" "-V" "-M" "-b
     same "200k lines" $args
 done
 
-echo "== randomised differential tests"
+echo "$(date +%T) == randomised differential tests"
 if [ "$MODE" = full ]; then SEEDS="1 2 3 4 5 6 7 8 9 10"; CASES=2000; else SEEDS="1 2"; CASES=400; fi
 for s in $SEEDS; do
-    if python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --cases $CASES --seed $s \
+    if timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES --seed $s \
             --locales "$LOCALES" ${EXTRA:+--extra "$EXTRA"} ${THREADS:+--threads "$THREADS"}; then ok; else bad "difftest seed $s"; fi
 done
 
-echo "== parallel code paths forced on small inputs (PARSORT_TINY_CHUNKS=1)"
+echo "$(date +%T) == parallel code paths forced on small inputs (PARSORT_TINY_CHUNKS=1)"
 for s in $SEEDS; do
-    if PARSORT_TINY_CHUNKS=1 python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --cases $CASES \
+    if PARSORT_TINY_CHUNKS=1 timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES \
             --seed $((s + 100)) --locales "$LOCALES" --threads 1,2,3,4,7; then ok; else bad "difftest tiny seed $s"; fi
 done
 # large inputs with several thread counts
+echo "$(date +%T) == 300k lines, --parallel 1/2/3/8"
 python3 -I "$HERE/gen.py" --lines 300000 --kind mixed --seed 9 > "$T/in"
 for th in 1 2 3 8; do
     for args in "" "-n" "-u" "-s -k2,2" "-r" "-f -u"; do
@@ -91,5 +113,10 @@ for th in 1 2 3 8; do
 done
 
 echo "------------------------------------------------------------"
+if [ "$FAIL" -ne 0 ]; then
+    { echo "reference: $SORT"; "$SORT" --version | head -1; uname -a; nproc; locale -a 2>/dev/null | head -50; } > "$FAILDIR/system-info.txt"
+    tar czf "$FAILDIR.tar.gz" -C "$(dirname "$FAILDIR")" "$(basename "$FAILDIR")"
+    echo "Failing cases collected in: $FAILDIR.tar.gz  (please send this file)"
+fi
 echo "PASSED: $PASS  FAILED: $FAIL"
 [ "$FAIL" -eq 0 ]
