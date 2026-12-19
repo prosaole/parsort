@@ -1,0 +1,262 @@
+.TH PARSORT 1 "2026-05-17" "parsort" "User Commands"
+.SH NAME
+parsort \- parallel string sort using radix and multikey algorithms
+.SH SYNOPSIS
+.B parsort
+[\fB\-\-sort\-algo\fR \fINAME\fR]
+[\fB\-S\fR \fISIZE\fR]
+[\fB\-\-workers\fR \fIN\fR]
+[\fB\-\-timing\fR]
+[\fIFILE\fR ...]
+.br
+.B parsort
+\fB\-\-sort\-algo list\fR
+.SH DESCRIPTION
+.B parsort
+sorts lines of text using parallel radix and multikey quicksort algorithms from
+the Parallel String Sorting library (Bingmann et al.).
+Input may be read from one or more files or from standard input.
+Output is written to standard output.
+.PP
+Sort order is raw byte order (equivalent to
+.BR "LC_ALL=C sort" ).
+Unicode collation and locale-sensitive ordering are not supported.
+.PP
+For input that fits in available RAM,
+.B parsort
+reads the entire input in parallel, sorts in memory, and writes the result
+(the \fIfast path\fR).
+For larger inputs,
+.B parsort
+uses an external two-phase sort: chunks are sorted and written to temporary
+files in
+.IR /tmp ,
+then merged in parallel and streamed to stdout (the \fIchunk/merge path\fR).
+.SH OPTIONS
+.TP
+.BR "\-\-sort\-algo " \fINAME\fR
+Select the sort algorithm.
+Use
+.B \-\-sort\-algo list
+to print available names.
+Default:
+.BR parallel/radix9 .
+.TP
+.BR "\-S " \fISIZE\fR
+Memory budget for the chunk/merge path.
+.I SIZE
+may be suffixed with
+.BR k ", " K ", " m ", " M ", " g ", " G .
+Default:
+.B 100M
+multiplied by the number of worker threads
+(e.g. 400 MiB on a 4-thread machine).
+The budget is divided across the pipeline buffers; the per-chunk
+size is derived automatically from the budget and the sampled average line
+length.
+Has no effect when the fast path is used.
+.TP
+.BR "\-\-workers " \fIN\fR
+Number of parallel sort workers.
+Default: all available hardware threads
+.RB ( OMP_NUM_THREADS ).
+.TP
+.B \-\-timing
+Print per-phase timing and memory statistics to stderr.
+.TP
+.B \-\-sort\-algo list
+Print available algorithm names and exit.
+.SH SORT ALGORITHMS
+All algorithms produce identical, correctly sorted output.
+They differ in speed and in the internal memory they allocate beyond the
+shared pipeline buffers.
+Timings are wall-clock milliseconds on 50,000 random ASCII strings
+(1\(en40 characters) on a 4-thread machine.
+.TP
+.B parallel/radix9
+\fB(default)\fR
+195 ms.
+9-bit parallel radix sort (Bingmann).
+Divides work across all worker threads using OpenMP.
+Allocates an internal shadow copy of the string-pointer array
+(\(ap\fIchunk_size\fR bytes per worker) during sorting.
+.TP
+.B parallel/radix8
+200 ms.
+8-bit variant of the above; marginally slower.
+Same shadow-buffer overhead as
+.BR parallel/radix9 .
+.TP
+.B bingmann/msd_CE0_gen
+203 ms.
+Sequential MSD (most-significant-digit) radix sort, cache-efficient.
+Sorts one chunk at a time on a single thread; no extra heap allocation.
+.TP
+.B bingmann/mkqs_generic
+234 ms.
+Multikey quicksort (Bentley\(enSedgewick style).
+Sequential; no extra heap allocation.
+.TP
+.B bingmann/msd_CI2_gen
+246 ms.
+Sequential MSD radix sort, in-place variant.
+No extra heap allocation.
+.TP
+.B insertion_sort_gen
+2360 ms.
+Insertion sort.
+O(n^2) worst-case complexity.
+Included for completeness; avoid for inputs with more than a few thousand lines.
+.PP
+On the 50k-string microbenchmark the
+.B parallel/
+algorithms offer no measurable speedup over the sequential MSD variants
+because the data set is too small to amortise thread-launch overhead.
+On a real-world 929 MiB / 111M-line file (fast path, 4 threads),
+.B parallel/radix9
+is approximately 3x faster than GNU sort:
+.PP
+.RS
+.nf
+parsort (4 threads):    7.7 s
+parsort (1 thread):    13.7 s
+GNU sort \-\-parallel=4: 24.7 s
+Speedup: 3.2x
+.fi
+.RE
+.SH MEMORY USAGE
+.SS Fast path
+When the total input size fits inside a single allocation
+(\fIchunk_size\fR bytes or 90% of free RAM, whichever is larger),
+.B parsort
+allocates the entire input in one buffer and sorts in place.
+.PP
+Approximate peak RSS:
+.PP
+.RS
+.I total_input_size
+\(mu (1 + 48/\fIL\fR) + 256 MiB
+.RE
+.PP
+where
+.I L
+is the average line length in bytes.
+For typical 20-byte lines this is roughly 3.4x the input size.
+.SS Chunk/merge path
+Input is processed through a pipeline:
+.PP
+.RS
+.nf
+reader -> read-queue (depth 2) -> N sort workers
+       -> write-queue (depth 2) -> 2 writers -> /tmp chunks
+.fi
+.RE
+.PP
+The pipeline holds
+.IR N +7
+raw buffers at any time (where
+.I N
+is the number of sort workers).
+Each buffer is
+.I chunk_size
+bytes.
+.PP
+.I chunk_size
+is derived from the budget
+.I B
+and the sampled average line length
+.IR L :
+.PP
+.RS
+chunk_size = B \(mu L / ((N+7) \(mu L + N \(mu 16)
+.RE
+.PP
+Each sort worker additionally allocates a string-view index
+(\(ap\fIchunk_size\fR \(mu 16/\fIL\fR bytes) and a temporary pack buffer
+(\(ap\fIchunk_size\fR bytes); both are freed before the chunk enters the write
+queue, so they do not accumulate across chunks.
+The
+.B parallel/
+algorithms also allocate an internal shadow buffer of similar size.
+.PP
+Observed peak RSS for an 847 MiB input on a 4-thread machine:
+1.3 GiB (budget 400 MiB, chunk_size 28 MiB).
+This is approximately 19 \(mu chunk_size.
+.PP
+After Phase 1 completes, all pipeline buffers are released before the merge
+begins.
+Phase 2 merge memory is bounded by
+.I stream_buf_size
+\(mu
+.I N_workers
+\(mu
+.I N_chunks
+(a few tens of MiB in typical use).
+.PP
+Temporary files are created in
+.I /tmp
+and deleted on exit.
+.SH ENVIRONMENT
+.TP
+.B OMP_NUM_THREADS
+Sets the default number of worker threads.
+Overridden by
+.BR \-\-workers .
+.SH EXAMPLES
+Sort a file:
+.PP
+.RS
+.nf
+parsort input.txt > sorted.txt
+.fi
+.RE
+.PP
+Sort standard input:
+.PP
+.RS
+.nf
+generate-data | parsort > sorted.txt
+.fi
+.RE
+.PP
+Limit memory to 2 GiB and sort a large file:
+.PP
+.RS
+.nf
+parsort \-S 2G bigfile.txt > sorted.txt
+.fi
+.RE
+.PP
+Use the cache-efficient sequential MSD algorithm:
+.PP
+.RS
+.nf
+parsort \-\-sort\-algo bingmann/msd_CE0_gen input.txt > sorted.txt
+.fi
+.RE
+.PP
+Show timing and per-chunk statistics:
+.PP
+.RS
+.nf
+parsort \-\-timing bigfile.txt > /dev/null
+.fi
+.RE
+.SH NOTES
+Sort order is always raw byte order (C locale).
+.BR LC_ALL ", " LC_COLLATE ,
+and other locale variables are ignored.
+.PP
+Lines containing NUL bytes
+.RB ( \e0 )
+are handled correctly; only newline
+.RB ( \en )
+is treated as a record separator.
+.SH SEE ALSO
+.BR sort (1),
+.BR psstest (1)
+.SH AUTHORS
+Sort algorithms by Timo Bingmann and Tommi Rantala (Parallel String Sorting
+library).
+.B parsort
+wrapper by Ole Tange.

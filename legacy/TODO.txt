@@ -1,0 +1,55 @@
+DONE Task:
+
+compile and run:
+https://github.com/bingmann/parallel-string-sorting
+
+
+DONE Task:
+
+Extend parallel-string-sorting with a simple command line tool for sorting
+strings.
+
+
+DONE Task:
+Extend the tool with --sort-algo to select between the algos
+
+
+DONE Task:
+Extend the tool so it can sort any input (incl data with \0)
+I have put /tmp/big1+2 on vb1 that you can test with
+
+
+DONE Task:
+Running GNU sort is slow.
+Record GNU sort timing once (in a file)
+and use that.
+Maybe use make to generate the timing file
+so make automatically will not regenerate the file.
+
+
+DONE Task:
+Optimize speed for big files.
+
+Implemented two-phase external sort with:
+- Adaptive chunk_size: samples avg line length, derives chunk_size so
+  (buf + views overhead) ≤ budget; budget = -S or 100 MiB × n_threads;
+  minimum 64 MiB (64 MiB/thread always available)
+- Ping-pong I/O: background thread fills next chunk while OMP sort runs
+- Print-while-merging: printer thread streams each merge segment to stdout
+  as soon as the merge thread for that range completes
+- Streaming k-way merge using ChunkStream (pread, no mmap), bounded memory
+- Fast path (input fits in chunk_size or available RAM): parallel pread+scan
+  + parallel sort + writev.  Achieves 2x speedup vs GNU sort on 929 MiB /
+  111M-line file with 4 threads.  (Free-RAM threshold, parallel pread,
+  malloc instead of mmap+MAP_POPULATE.)
+
+
+Task:
+Adapt the tool to support all options from GNU Sort (see coreutils/)
+Copy all you need from GNU Sort.
+Make sure you respect locale (LC_*) It should probably run strxfrm once on each string.
+
+
+Task:
+Make a minimal patch to GNU Sort to merge --sort-algo so GNU Sort supports
+the tool in task 4.

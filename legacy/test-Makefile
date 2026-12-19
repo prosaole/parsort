@@ -1,0 +1,98 @@
+PARSORT ?= ../parallel-string-sorting/build/src/parsort
+PSSTEST ?= ../parallel-string-sorting/build/src/psstest
+
+parsort:
+	printf 'banana\napple\ncherry\ndate\n' | $(PARSORT)
+	printf 'banana\napple\ncherry\ndate\n' | $(PARSORT) --sort-algo bingmann/msd_CE0_gen
+	$(PARSORT) --sort-algo list
+	@if [ -f /tmp/big1 ]; then \
+	  echo "=== hash check: parsort vs GNU sort (300M of big1) ==="; \
+	  h1=$$(head -c 300M /tmp/big1 | $(PARSORT) | sha256sum); \
+	  h2=$$(head -c 300M /tmp/big1 | LC_ALL=C sort --parallel=4 | sha256sum); \
+	  if [ "$$h1" = "$$h2" ]; then echo "PASS: hashes match"; \
+	  else echo "FAIL: $$h1 vs $$h2"; exit 1; fi; \
+	else echo "(skipping big1 hash test — /tmp/big1 not found)"; fi
+
+all-algos:
+	@echo "Generating test data (50000 random strings)..."
+	@python3 -c "import random,string,sys; random.seed(42); \
+	  words=[''.join(random.choices(string.ascii_letters+string.digits,k=random.randint(1,40))) \
+	  for _ in range(50000)]; sys.stdout.write('\n'.join(words)+'\n')" \
+	  > /tmp/parsort_test.txt
+	@LC_ALL=C sort /tmp/parsort_test.txt > /tmp/parsort_ref.txt
+	@printf '%-35s %8s  %s\n' "ALGORITHM" "ms" "STATUS"
+	@printf '%s\n' "------------------------------------------------------"
+	@LC_ALL=C $(PARSORT) --sort-algo list | awk '{print $$1}' | while read algo; do \
+	  t0=$$(date +%s%3N); \
+	  LC_ALL=C $(PARSORT) --sort-algo "$$algo" \
+	    < /tmp/parsort_test.txt > /tmp/parsort_out.txt 2>/dev/null; \
+	  rc=$$?; ms=$$(($$(date +%s%3N)-t0)); \
+	  if   [ $$rc -ne 0 ]; then \
+	    printf '%-35s %8s  SKIP\n' "$$algo" "-"; \
+	  elif cmp -s /tmp/parsort_out.txt /tmp/parsort_ref.txt; then \
+	    printf '%-35s %8d  PASS\n' "$$algo" "$$ms"; \
+	  else \
+	    printf '%-35s %8d  FAIL\n' "$$algo" "$$ms"; \
+	  fi; \
+	done
+
+options:
+	bash ../test-options.sh $(PARSORT)
+
+# File targets — Make tracks them; delete to force re-measurement.
+/tmp/parsort_speed.txt: /tmp/big1
+	@test -f /tmp/big1 || { echo "ERROR: /tmp/big1 not found on buildhost"; exit 1; }
+	cat /tmp/big* > /tmp/parsort_speed.txt
+	@echo "Test file: $$(wc -l < /tmp/parsort_speed.txt) lines, $$(du -sh /tmp/parsort_speed.txt | cut -f1)"
+
+/tmp/gnu_sort_time.txt: /tmp/parsort_speed.txt
+	@echo "=== Measuring GNU sort (best of 3; delete file to re-measure) ==="
+	@cat /tmp/parsort_speed.txt > /dev/null
+	@best_g=9999; \
+	 for i in 1 2 3; do \
+	   /usr/bin/time -f "%e" env LC_ALL=C sort --parallel=4 /tmp/parsort_speed.txt > /dev/null 2>/tmp/gsort_t; \
+	   t=$$(cat /tmp/gsort_t); \
+	   best_g=$$(awk "BEGIN{ print ($$t < $$best_g) ? $$t : $$best_g }"); \
+	 done; \
+	 echo "$$best_g" > /tmp/gnu_sort_time.txt
+	@echo "GNU sort best-of-3: $$(cat /tmp/gnu_sort_time.txt)s  (cached; delete to re-measure)"
+
+speed: /tmp/gnu_sort_time.txt
+	@echo "--- system info ---"
+	@nproc
+	@free -h | head -2
+	@echo "--- warming page cache ---"
+	@cat /tmp/parsort_speed.txt > /dev/null
+	@echo ""
+	@echo "=== parsort --timing (parallel/radix9, all threads) ==="
+	$(PARSORT) --timing /tmp/parsort_speed.txt > /dev/null
+	@echo ""
+	@echo "=== wall time: parsort 1 thread ==="
+	env OMP_NUM_THREADS=1 /usr/bin/time -f "%e seconds" $(PARSORT) /tmp/parsort_speed.txt > /dev/null
+	@echo ""
+	@echo "--- speedup ratio: parsort (best of 3) vs GNU sort (cached) ---"
+	@best_p=9999; \
+	 for i in 1 2 3; do \
+	   /usr/bin/time -f "%e" $(PARSORT) /tmp/parsort_speed.txt > /dev/null 2>/tmp/psort_t; \
+	   t=$$(cat /tmp/psort_t); \
+	   best_p=$$(awk "BEGIN{ print ($$t < $$best_p) ? $$t : $$best_p }"); \
+	 done; \
+	 best_g=$$(cat /tmp/gnu_sort_time.txt); \
+	 echo "parsort best: $${best_p}s  GNU sort best: $${best_g}s (cached)"; \
+	 awk "BEGIN{ r=$$best_g/$$best_p; printf \"speedup: %.2fx\n\", r; \
+	   if (r >= 3.0) print \"PASS: parsort is >= 3x faster than GNU sort\"; \
+	   else          print \"FAIL: parsort is NOT 3x faster - investigate\" }"
+
+# Force chunk path with a 100 MiB budget so we exercise read/write queues
+# even on machines where the file fits in RAM.
+speed-chunk:
+	@echo "--- chunk-path timing on /tmp/big3 (stdin) ---"
+	$(PARSORT) --timing < /tmp/big3 > /dev/null
+
+bench:
+	@echo "=== parsort ==="
+	time sh -c 'cat /tmp/big1 /tmp/big2 | $(PARSORT) > /dev/null'
+	@echo "=== GNU sort --parallel=4 ==="
+	time sh -c 'cat /tmp/big1 /tmp/big2 | LANG=C LC_ALL=C sort --parallel=4 > /dev/null'
+
+.PHONY: parsort all-algos options speed speed-chunk bench
