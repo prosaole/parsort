@@ -51,8 +51,18 @@ best_time() {   # best_time CMD... ; prints best wall time of REPEAT runs
 
 args_for() { case $1 in numeric) echo "-t, -k2,2n";; *) echo "";; esac; }
 
-echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling" > "$OUT"
-echo "machine: $(uname -srm), nproc=$NPROC, $(grep MemTotal /proc/meminfo)"
+MACHINE="$(uname -srm), nproc=$NPROC, $(grep MemTotal /proc/meminfo | tr -s ' '), $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), swap used: $(free -m | awk '/Swap/{print $3}') MB"
+echo "machine: $MACHINE"
+# Columns:
+#  parsort_s/gnu_s     best wall time;  speedup_vs_gnu = gnu_s/parsort_s;  parsort_scaling = T(1)/T(P)
+#  engine,read_s,sort_s,write_s   parsort's own phase times (PARSORT_VERBOSE) for one extra run
+#  io_only_s           parsort with the sort skipped (PARSORT_ENGINE=none): read+split+write = the
+#                      part that does not sort (Amdahl: compare with parsort_s)
+#  cat_s               cat FILE > /dev/null (raw read from page cache, single thread)
+#  runs_s              parsort with PARSORT_PSS=runs (P sequential string sorts + parallel merge)
+#                      instead of the default pS5 - to decide which strategy to use
+echo "# machine: $MACHINE" > "$OUT"
+echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling,engine,read_s,sort_s,write_s,io_only_s,cat_s,runs_s" >> "$OUT"
 for kind in $KINDS; do
     f="$DATADIR/$kind-${SIZE_MB}M.txt"
     if [ ! -s "$f" ]; then
@@ -60,6 +70,7 @@ for kind in $KINDS; do
         python3 -I "$HERE/test/gen.py" --kind "$kind" --bytes $((SIZE_MB * 1024 * 1024)) --seed 1 > "$f"
     fi
     cat "$f" > /dev/null   # warm page cache
+    tcat=$(best_time cat "$f")
     for loc in $LOCALES; do
         a="$(args_for "$kind")${MEM:+ -S $MEM}"
         # correctness check once per data set/locale
@@ -73,10 +84,20 @@ for kind in $KINDS; do
             # shellcheck disable=SC2086
             tg=$(best_time env LC_ALL=$loc "$SORT" $a --parallel=$th "$f")
             [ -z "$t1" ] && t1=$tp
+            # shellcheck disable=SC2086
+            tio=$(best_time env PARSORT_ENGINE=none LC_ALL=$loc "$P" $a --parallel=$th "$f")
+            # shellcheck disable=SC2086
+            truns=$(best_time env PARSORT_PSS=runs LC_ALL=$loc "$P" $a --parallel=$th "$f")
+            # shellcheck disable=SC2086
+            ph=$(env PARSORT_VERBOSE=1 LC_ALL=$loc "$P" $a --parallel=$th "$f" 2>&1 >/dev/null | grep 'engine=' | tail -1)
+            eng=$(echo "$ph" | sed -n 's/.*engine=\([^ ]*\).*/\1/p')
+            rd=$(echo "$ph" | sed -n 's/.*read=\([0-9.]*\)s.*/\1/p')
+            so=$(echo "$ph" | sed -n 's/.*sort=\([0-9.]*\)s.*/\1/p')
+            wr=$(echo "$ph" | sed -n 's/.*write=\([0-9.]*\)s.*/\1/p')
             sp=$(echo "scale=2; $tg / $tp" | bc); sc=$(echo "scale=2; $t1 / $tp" | bc)
-            printf '%-9s %-8s %-12s P=%-3s parsort=%7ss gnu=%7ss vs-gnu=%5sx scaling=%5sx\n' \
-                "$kind" "$loc" "${a:-(none)}" "$th" "$tp" "$tg" "$sp" "$sc"
-            echo "$kind,$loc,$a,$th,$tp,$tg,$sp,$sc" >> "$OUT"
+            printf '%-9s %-8s %-12s P=%-3s parsort=%7ss gnu=%7ss vs-gnu=%5sx scaling=%5sx  [%s read=%s sort=%s write=%s io-only=%s cat=%s runs=%s]\n' \
+                "$kind" "$loc" "${a:-(none)}" "$th" "$tp" "$tg" "$sp" "$sc" "$eng" "$rd" "$so" "$wr" "$tio" "$tcat" "$truns"
+            echo "$kind,$loc,$a,$th,$tp,$tg,$sp,$sc,$eng,$rd,$so,$wr,$tio,$tcat,$truns" >> "$OUT"
         done
     done
 done

@@ -78,7 +78,7 @@ void parallel_sort_runs_merge(T* a, size_t n, Cmp3 cmp, RunSort runsort, int P,
         }
 
     // 4. merge each output part independently
-    std::vector<T> out(n);
+    fvec<T> out(n);
     std::vector<size_t> obeg(P + 1, 0);
     for (int j = 0; j < P; ++j) {
         size_t s = 0;

@@ -32,8 +32,9 @@ men som skalerer med antallet af CPU'er uden en seriel slut-merge. Hele planen s
 | `keys` | alle andre tilfælde, der kan kodes | Hver linje får en NUL-fri nøgle, der kan sorteres med `memcmp` (`src/keyenc.cpp`); nøglerne sorteres med tlx/PSS; input-indekset bagerst giver stabil rækkefølge |
 | `compare` | `-V`, `-R`, NUL i nøgler med locale-sortering, eller når glibcs `strxfrm` og `strcoll` er uenige | Stabil parallel multiway mergesort med den porterede GNU-`compare()` |
 
-Strengsortering med P > 4 tråde bruger pS5 (`tlx::sort_strings_parallel`). Med færre tråde
-sorteres P runs med den sekventielle tlx-sortering, og derefter laves en parallel multiway merge.
+Strengsortering med flere tråde bruger pS5 (`tlx::sort_strings_parallel`). Alternativet er at
+sortere P runs med den sekventielle tlx-sortering og derefter lave en parallel multiway merge
+(`PARSORT_PSS=runs`); det tabte på zipf- og url-data.
 Valget kan overstyres med `PARSORT_PSS=ps5|runs` og motoren med `PARSORT_ENGINE=keys|compare`
 (til test).
 
@@ -128,6 +129,18 @@ DATADIR=/stor/disk REPEAT=1 bench/bench.sh build/parsort 4000 1 2 4 8 16
 # kun bestemte datasæt
 KINDS="random20 urls" LOCALES=C bench/bench.sh build/parsort 1000
 ```
+
+For hver kørsel skriver CSV'en (`bench-results.csv`) også:
+- hvilken motor der blev brugt, og parsorts egne fasetider (`read_s`, `sort_s`, `write_s`);
+- `io_only_s`: parsort uden selve sorteringen (`PARSORT_ENGINE=none`), altså kun læsning,
+  linjeopdeling og skrivning;
+- `cat_s`: rå læsning af filen;
+- `runs_s`: den alternative strategi (`PARSORT_PSS=runs`).
+
+Første linje i CSV'en er en kommentar med maskininfo, også hvor meget swap der er i brug.
+Med de tal kan man se, hvor stor en del af tiden der ikke sorteres (Amdahl).
+`make test-scaling` sammenligner fasetider for 1 og 2 tråde og fejler, hvis skaleringen
+forsvinder. Den køres også som en del af `make test`.
 
 Scriptet genererer data med `test/gen.py` og tjekker først, at output er byte-identisk med GNU
 sort. Derefter skrives `bench-results.csv` med kolonnerne parsort-tid, GNU-tid, speedup i forhold

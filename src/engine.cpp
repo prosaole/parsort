@@ -33,7 +33,7 @@ namespace parsort {
 static void pss_sort(unsigned char** strs, size_t n, int P) {
     if (P <= 1 || n < 4096) { tlx::sort_strings(strs, n); return; }
     const char* e = getenv("PARSORT_PSS");
-    bool ps5 = e ? strcmp(e, "ps5") == 0 : P > 4;
+    bool ps5 = e ? strcmp(e, "ps5") == 0 : true;   // runs+merge lost on zipf/urls (bench 2026-12-19)
     if (ps5) {
         tlx::sort_strings_detail::ps5_num_threads() = (size_t)P;
         tlx::sort_strings_parallel(strs, n);
@@ -48,7 +48,7 @@ static void pss_sort(unsigned char** strs, size_t n, int P) {
         // cache misses on the string bodies during the merge)
         double T1 = omp_get_wtime();
         struct SP { uint64_t key; unsigned char* p; };
-        std::vector<SP> sp(n);
+        fvec<SP> sp(n);
 #pragma omp parallel for num_threads(P) schedule(static)
         for (size_t i = 0; i < n; ++i) {
             const unsigned char* q = strs[i];
@@ -73,28 +73,29 @@ static void pss_sort(unsigned char** strs, size_t n, int P) {
 }
 
 static bool sort_zero_copy(InputData& in, int P) {
-    std::vector<Line>& L = in.lines;
+    LineVec& L = in.lines;
     const size_t n = L.size();
-    std::atomic<bool> has_nul{false};
-#pragma omp parallel for num_threads(P) schedule(static)
-    for (size_t i = 0; i < n; ++i)
-        if (L[i].len && memchr(L[i].text, '\0', L[i].len)) has_nul = true;
-    if (has_nul) return false;
-    std::vector<unsigned char*> ptr(n);
+    if (in.has_nul) return false;
+    double T0 = omp_get_wtime();
+    fvec<unsigned char*> ptr(n);
 #pragma omp parallel for num_threads(P) schedule(static)
     for (size_t i = 0; i < n; ++i) ptr[i] = (unsigned char*)L[i].text;
+    double T1 = omp_get_wtime();
     pss_sort(ptr.data(), n, P);
+    double T2 = omp_get_wtime();
     const bool rev = g_cfg.reverse;
 #pragma omp parallel for num_threads(P) schedule(static)
     for (size_t i = 0; i < n; ++i) {
         const char* t = (const char*)ptr[rev ? n - 1 - i : i];
         L[i] = Line{t, strlen(t), nullptr, nullptr};
     }
+    if (getenv("PARSORT_VERBOSE"))
+        fprintf(stderr, "parsort: zero-copy prep=%.3f strsort=%.3f rebuild=%.3f\n", T1 - T0, T2 - T1, omp_get_wtime() - T2);
     return true;
 }
 
 static bool sort_keys(InputData& in, int P) {
-    std::vector<Line>& L = in.lines;
+    LineVec& L = in.lines;
     const size_t n = L.size();
     double E0 = omp_get_wtime();
     std::vector<std::string> arena(P);
@@ -122,15 +123,15 @@ static bool sort_keys(InputData& in, int P) {
     }
     if (fail) return false;
     double E1 = omp_get_wtime();
-    std::vector<unsigned char*> ptr(n);
+    fvec<unsigned char*> ptr(n);
 #pragma omp parallel for num_threads(P) schedule(static, 1)
     for (int t = 0; t < P; ++t)
         for (size_t i = lo[t]; i < lo[t + 1]; ++i)
             ptr[i] = (unsigned char*)arena[t].data() + offs[t][i - lo[t]];
     offs.clear(); offs.shrink_to_fit();
     pss_sort(ptr.data(), n, P);
-    std::vector<Line> sorted(n);
-    std::vector<uint64_t> order(n);
+    LineVec sorted(n);
+    fvec<uint64_t> order(n);
 #pragma omp parallel for num_threads(P) schedule(static)
     for (size_t i = 0; i < n; ++i) {
         uint64_t idx;
@@ -165,6 +166,7 @@ static bool sort_keys(InputData& in, int P) {
 const char* sort_lines(InputData& in, int P) {
     const char* forced = getenv("PARSORT_ENGINE");   // test/benchmark hook
     std::string f = forced ? forced : "";
+    if (f == "none") return "none";   // benchmark hook: read + write only (I/O baseline)
     if (in.lines.size() > 1 && f != "compare") {
         if (keyenc_supported()) {
             if (keyenc_whole_line_bytes() && f != "keys" && sort_zero_copy(in, P)) return "zero-copy";

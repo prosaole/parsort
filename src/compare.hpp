@@ -7,8 +7,49 @@
 #include <cstdint>
 #include <vector>
 #include <string>
+#include <memory>
+#include <type_traits>
+#include <utility>
+#include <cstdlib>
+#include <new>
+#include <sys/mman.h>
 
 namespace parsort {
+
+// Allocator that default-initializes (i.e. does NOT zero) trivial elements.
+// std::vector<T>(n)/resize() would otherwise memset the whole array on one
+// thread - a serial step and serial page faults before any parallel work.
+template <typename T, typename A = std::allocator<T>>
+struct default_init_alloc : A {
+    template <typename U> struct rebind {
+        using other = default_init_alloc<U, typename std::allocator_traits<A>::template rebind_alloc<U>>;
+    };
+    using A::A;
+    using value_type = typename std::allocator_traits<A>::value_type;
+    // Large arrays: 2 MiB aligned + MADV_HUGEPAGE -> far fewer page faults.
+    value_type* allocate(size_t n) {
+        size_t bytes = n * sizeof(value_type);
+        if (bytes < (size_t(8) << 20)) return A::allocate(n);
+        const size_t HP = size_t(2) << 20;
+        size_t rounded = (bytes + HP - 1) / HP * HP;
+        void* p = aligned_alloc(HP, rounded);
+        if (!p) throw std::bad_alloc();
+        madvise(p, rounded, MADV_HUGEPAGE);
+        return static_cast<value_type*>(p);
+    }
+    void deallocate(value_type* p, size_t n) {
+        if (n * sizeof(value_type) < (size_t(8) << 20)) A::deallocate(p, n);
+        else free(p);
+    }
+    template <typename U>
+    void construct(U* p) noexcept(std::is_nothrow_default_constructible<U>::value) { ::new ((void*)p) U; }
+    template <typename U, typename... Args>
+    void construct(U* p, Args&&... args) {
+        std::allocator_traits<A>::construct(static_cast<A&>(*this), p, std::forward<Args>(args)...);
+    }
+};
+template <typename T> using fvec = std::vector<T, default_init_alloc<T>>;
+
 
 constexpr int TAB_DEFAULT = 256;          // CHAR_MAX+1 style sentinel: "no -t"
 constexpr int NON_CHAR = 256;             // no thousands separator
@@ -64,6 +105,8 @@ struct Line {
     const char* keybeg;   // first key start (only if keys non-empty)
     const char* keylim;   // first key limit
 };
+using LineVec = fvec<Line>;
+using CharBuf = fvec<char>;
 
 const char* begfield(const Line& line, const KeyField& key);
 const char* limfield(const Line& line, const KeyField& key);

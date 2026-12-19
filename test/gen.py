@@ -29,6 +29,8 @@ def main():
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     words = ["".join(r.choice("abcdefghij") for _ in range(r.randint(2, 9))) for _ in range(5000)]
     zipf_w = [1.0 / (i + 1) for i in range(len(words))]
+    import itertools
+    zipf_cum = list(itertools.accumulate(zipf_w))
     hosts = ["www.example.com", "www.example.org", "cdn.example.net", "a.b.c.example.dk"]
 
     def line(i):
@@ -38,7 +40,7 @@ def main():
         if k == "urls":
             return "https://%s/%s/%s/%d" % (r.choice(hosts), r.choice(words), r.choice(words), r.randint(0, 99999))
         if k == "zipf":
-            return r.choices(words, zipf_w)[0]
+            return r.choices(words, cum_weights=zipf_cum)[0]
         if k == "sorted" or k == "reverse":
             return "%012d" % (i if k == "sorted" else 10**11 - i)
         if k == "numeric":

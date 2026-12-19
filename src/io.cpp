@@ -3,6 +3,7 @@
 #include "options.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -14,7 +15,7 @@ namespace parsort {
 
 // Read a whole fd.  Regular files are read with parallel pread() (P threads,
 // disjoint byte ranges); pipes/ttys are read sequentially in large blocks.
-static void read_fd_all(int fd, std::vector<char>& buf, const char* name, int P) {
+static void read_fd_all(int fd, CharBuf& buf, const char* name, int P) {
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
         off_t start = lseek(fd, 0, SEEK_CUR);
@@ -61,7 +62,7 @@ static void read_fd_all(int fd, std::vector<char>& buf, const char* name, int P)
 // finds each thread's first line start and counts lines; pass 2 writes the
 // Line descriptors at prefix-summed positions, replaces delimiters by NUL and
 // precomputes the first key position.
-static void split_lines(std::vector<char>& buf, std::vector<Line>& lines, int P) {
+static void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
     const char eol = g_cfg.eolchar;
     char* base = buf.data();
     const size_t n = buf.size();
@@ -91,12 +92,14 @@ static void split_lines(std::vector<char>& buf, std::vector<Line>& lines, int P)
     for (int t = 0; t < P; ++t) off[t + 1] = off[t] + count[t];
     size_t old = lines.size();
     lines.resize(old + off[P]);
+    std::atomic<bool> nul_seen{false};
 #pragma omp parallel for num_threads(P) schedule(static, 1)
     for (int t = 0; t < P; ++t) {
         Line* out = lines.data() + old + off[t];
         size_t p = first[t];
         for (size_t c = 0; c < count[t]; ++c) {
             char* e = (char*)memchr(base + p, eol, n - p);
+            if (eol != '\0' && memchr(base + p, '\0', e - (base + p))) nul_seen = true;
             *e = '\0';
             Line l{base + p, (size_t)(e - (base + p)), nullptr, nullptr};
             init_line_keys(l);
@@ -104,6 +107,7 @@ static void split_lines(std::vector<char>& buf, std::vector<Line>& lines, int P)
             p = (size_t)(e - base) + 1;
         }
     }
+    if (nul_seen) has_nul = true;
 }
 
 void read_inputs(const std::vector<std::string>& files, InputData& in, int P) {
@@ -116,12 +120,12 @@ void read_inputs(const std::vector<std::string>& files, InputData& in, int P) {
         fds.push_back(fd);
     }
     for (size_t i = 0; i < files.size(); ++i) {
-        auto buf = std::make_unique<std::vector<char>>();
+        auto buf = std::make_unique<CharBuf>();
         read_fd_all(fds[i], *buf, files[i].c_str(), P);
         if (fds[i] != STDIN_FILENO) close(fds[i]);
         if (buf->empty()) continue;
         if (buf->back() != eol) buf->push_back(eol);
-        split_lines(*buf, in.lines, P);
+        split_lines(*buf, in.lines, P, in.has_nul);
         in.buffers.push_back(std::move(buf));
     }
 }
@@ -130,7 +134,7 @@ void read_inputs(const std::vector<std::string>& files, InputData& in, int P) {
 // Output: the sorted lines are cut into rounds of P blocks; P threads assemble
 // their blocks (memcpy + -u filtering) in parallel, then one writer thread
 // writes the blocks in order (sequential output, no seeks).
-void write_output(const std::vector<Line>& lines, const char* outfile, int P) {
+void write_output(const LineVec& lines, const char* outfile, int P) {
     int fd = STDOUT_FILENO;
     const char* name = "standard output";
     if (outfile) {

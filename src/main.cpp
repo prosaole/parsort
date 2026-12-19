@@ -38,7 +38,7 @@ static void init_locale_numbers() {
 }
 
 // -c / -C: returns true if ordered.
-static bool check_sorted(const std::vector<Line>& lines, const char* file_name, char checkonly) {
+static bool check_sorted(const LineVec& lines, const char* file_name, char checkonly) {
     int nonunique = !g_cfg.unique;
     for (size_t i = 1; i < lines.size(); ++i) {
         if (nonunique <= compare(lines[i - 1], lines[i])) {

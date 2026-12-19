@@ -10,7 +10,7 @@ TESTMODE ?= full
 BENCH_MB ?= 50
 MEM      ?=
 
-.PHONY: upload debug-info all test test-quick test-locales locales bench clean
+.PHONY: test-scaling upload debug-info all test test-quick test-locales locales bench clean
 
 # Locales compiled privately with localedef (no root needed), used via LOCPATH.
 LOCDIR   := $(CURDIR)/$(BUILD)/locale
@@ -22,6 +22,11 @@ all:
 
 test: all
 	LOCALES=$(LOCALES) test/run-diff.sh $(PARSORT) $(TESTMODE)
+	test/scaling.sh $(PARSORT)
+
+# Scaling regression test (P=1 vs P=2 phase times; skipped on 1 CPU)
+test-scaling: all
+	test/scaling.sh $(PARSORT)
 
 test-quick: all
 	LOCALES=$(LOCALES) test/run-diff.sh $(PARSORT) quick

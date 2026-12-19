@@ -8,8 +8,9 @@
 namespace parsort {
 
 struct InputData {
-    std::vector<std::unique_ptr<std::vector<char>>> buffers;  // owns line storage
-    std::vector<Line> lines;
+    std::vector<std::unique_ptr<CharBuf>> buffers;  // owns line storage
+    LineVec lines;
+    bool has_nul = false;   // some line contains a NUL byte (not its terminator)
 };
 
 // Read all FILES ("-" = stdin) in order.  Every record's delimiter is replaced
@@ -17,6 +18,6 @@ struct InputData {
 void read_inputs(const std::vector<std::string>& files, InputData& in, int nthreads);
 
 // Write LINES (honouring -u) to OUTFILE or stdout.
-void write_output(const std::vector<Line>& lines, const char* outfile, int nthreads);
+void write_output(const LineVec& lines, const char* outfile, int nthreads);
 
 } // namespace parsort
