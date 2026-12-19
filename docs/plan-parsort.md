@@ -1,5 +1,12 @@
 # Plan: parsort, en parallel GNU sort-erstatning
 
+> **Status (2026-12-19):** M0 er færdig. Byggede dele: en enkelttrådet reference-sti, der porterer
+> GNU sorts `compare()`/`keycompare()`, CMake-build og en byte-eksakt differentialtest mod GNU sort.
+> M1-delen "parallel I/O" er også bygget: parallel indlæsning og linjeopdeling, en stabil parallel
+> komparator-sort uden seriel slut-merge, og output, der samles parallelt og skrives sekventielt.
+> Den eksterne sti, PSS-integrationen og `--compress-program` er ikke bygget endnu.
+> Benchmarks køres manuelt på brugerens maskine (se README.md). Der er ingen adgang til `vb1`.
+
 *Udarbejdet 2026-12-19 på grundlag af `3f772936-til-claude.zip`. Revideret efter brugerens
 instruks: Timo Bingmanns parallel-string-sorting (PSS) skal være sorteringsmotoren. Revideret
 igen: **data større end RAM er hovedfokus**; `$TMPDIR`/flere `-T` og `--compress-program` er
@@ -71,7 +78,7 @@ Zipfilen har to lag.
 * **`test/Makefile`** og **`test-options.sh`** indeholder røgtest, test af alle algoritmer, ca. 50
   differentialtests mod `LC_ALL=C sort` og speed-targets. Sammenligningen sker via `$(...)`, så
   den er ikke byte-eksakt, og tvetydige lige-nøgler undgås bevidst. Testdata (`/tmp/big1..3`)
-  ligger kun på build-hosten `vb1`.
+  lå kun på den oprindelige build-host (`vb1`). Der er ikke adgang til den; testdata genereres nu med `test/gen.py`.
 * **`TODO.txt`** og git-loggen: opgave 1–5 er DONE. Åbent:
   1. *"Adapt the tool to support all options from GNU Sort (see coreutils/). Copy all you need from
      GNU Sort. Respect locale (LC_\*); run strxfrm once on each string."*
@@ -84,7 +91,7 @@ Zipfilen har to lag.
   og `tests/sort/*`). Gnulib er ikke med, så `filevercmp`, `memcoll`/`xmemcoll0` og
   `hard_locale` mangler.
 * **`CLAUDE.md`** og **`Makefile`** (rod) beskriver arbejdsgangen: build og test kører på
-  `BUILDHOST=vb1` via `make r-<target>`. Der er tre separate git-repos (roden, PSS og coreutils).
+  en remote build-host via `make r-<target>`. **Den er erstattet af: brugerens egen maskine, manuel kørsel** (kommandoer i README.md). Der er tre separate git-repos (roden, PSS og coreutils).
   coreutils må aldrig committes.
 * **`.claude/settings.json`** indeholder tilladelser fra et andet projekt (yt-dlp) og er
   irrelevant.
@@ -97,7 +104,7 @@ Zipfilen har to lag.
 | Kompatibilitet | Alle GNU sort-optioner med byte-identisk output, også locale-sortering, og samme exitkoder (0/1/2). |
 | Data | Vilkårlige bytes, også NUL i linjer. Typisk ca. 20 tegn pr. linje. Op til 1 TB. stdin og filer. |
 | Tmp og ekstern sortering | **Hovedfokus.** Data > RAM. `$TMPDIR` og flere `-T`. `--compress-program` med GNU-semantik (fork/exec, pipes, `PROG -d`). Sekventiel læsning og skrivning i tmp er hurtig, men seek er langsom: tmp-filer skrives og læses kun sekventielt, og der bruges ingen `pwrite` på offsets og intet random access. |
-| Hardware | Målet er 128 kerner, 128 GB og NVMe. Minimum er 4 kerner og 4 GB. Lokalt sandkassemiljø: 2 kerner, 7 GB, g++ 13, cmake 3.28, GNU sort 9.4, kun `C`/`C.utf8`, **ingen Boost-headere** (PSS inkluderer `boost/array.hpp` m.fl., som skal erstattes med `std::`, eller også skal der bygges på vb1). |
+| Hardware | Målet er 128 kerner, 128 GB og NVMe. Minimum er 4 kerner og 4 GB. Lokalt sandkassemiljø: 2 kerner, 7 GB, g++ 13, cmake 3.28, GNU sort 9.4, kun `C`/`C.utf8`, **ingen Boost-headere** (PSS inkluderer `boost/array.hpp` m.fl., som skal erstattes med `std::`, eller også skal der bygges på brugerens maskine). |
 
 ### 1.4 Fejl og flaskehalse i den nuværende `parsort.cpp`
 
@@ -516,13 +523,13 @@ testes for korrekthed fra starten.
 
 | # | Milepæl | Indhold | Færdig når |
 |---|---|---|---|
-| **M0** | Infrastruktur og baseline | PSS-headerne, vi bruger, fjernes fra Boost, og libnuma gøres valgfri (lokalt build), eller der bygges på vb1. Byte-eksakt differential-harness. Datagenerator. **Seek-detektor** (§7.6). Den nuværende parsort og GNU sort måles (`-S` lille, `--compress-program`) pr. fase. Mikrobenchmark af PSS-algoritmerne. | Baseline-tabel og en harness, der fejler på de kendte fejl. |
+| **M0** | Infrastruktur og baseline | PSS-headerne, vi bruger, fjernes fra Boost, og libnuma gøres valgfri (lokalt build), eller der bygges på brugerens maskine (manuel kørsel). Byte-eksakt differential-harness. Datagenerator. **Seek-detektor** (§7.6). Den nuværende parsort og GNU sort måles (`-S` lille, `--compress-program`) pr. fase. Mikrobenchmark af PSS-algoritmerne. | Baseline-tabel og en harness, der fejler på de kendte fejl. |
 | **M1** | GNU-optioner + komparatortilstand | `getopt_long` med GNU-tabellen, keyfield-parser, port af `compare()` og gnulib-dele, med `tlx::stable_parallel_mergesort` som motor (in-memory). | Byte-identisk med GNU for alle optionskombinationer i C og C.utf8. |
 | **M2** | Parallel in-memory-sti med PSS | Parallel læsning/record-split, `-z` overalt, zero-copy og nøglearena (§3.3), NUL-fri kodning (§4.2), indekssuffiks, sekventiel outputstrøm med parallel blok-samling. | Differentiel fuzzing PSS ↔ komparator ↔ GNU er grøn. ≥ 3,5x på 4 kerner (C-locale). |
 | **M3** | **Ekstern kerne uden komprimering** | Splittervalg (sampling-pass/første fyldning, lighedsbuckets), run-dannelse med PSS på alle kerner, bucket-filer skrevet sekventielt af I/O-tråde, `-T` round-robin, `TMPDIR`, metadata, fase 2 i standardtilstand (sekventiel læsning af stykker, LCP-loser-tree med run-tie-break), sekventiel writer med dobbeltbuffering og spill, `-o` = input, signaloprydning. | Byte-identisk med GNU for input ≫ `-S` (fx `-S 1M`–`64M`): stdin, regulær fil, sorteret, omvendt, alle-ens, Zipf. **Nul ikke-sekventielle tmp-tilgange** målt med seek-detektoren. |
 | **M4** | **`--compress-program`** | Kompressor-/dekompressorprocesser (spawn, pipes, `-d`), `C_max`-grænser, F_SETPIPE_SZ, ikke-blokerende I/O-tråde, fallback ved spawn-fejl, fejl ved exit ≠ 0, oprydning af børn, prefetch-dekomprimering. | Grøn med `cat`, `gzip`, `zstd`, `lz4`, en langsom kompressor og en fejlende kompressor (§7.5). Ingen fd- eller proceslæk. |
 | **M5** | **Robusthed ved skævhed og store data** | Rekursiv re-split med reservoir-samples, run-konkatenering ved sorteret input, streaming-merge med NMERGE/`--batch-size` og flere niveauer, bucket-grupper ved mange filer, `-m` (bucket-split af sorterede inputs), adaptiv B ved stdin. | Grøn på skæve og fjendtlige fordelinger (§7.4). Hukommelse inden for `-S`. fd/proc inden for grænserne. |
-| **M6** | Locale og resten af optionerne | `strxfrm`-nøgler, locale-hybrid, `-V`, `-R`, parallel `-c`/`-C`, `--files0-from`, `--debug`, forældet syntaks. | GNU's sort-testsuite er portet og grøn. Locale-tests på vb1. |
+| **M6** | Locale og resten af optionerne | `strxfrm`-nøgler, locale-hybrid, `-V`, `-R`, parallel `-c`/`-C`, `--files0-from`, `--debug`, forældet syntaks. | GNU's sort-testsuite er portet og grøn. Locale-tests på brugerens maskine (manuel kørsel). |
 | **M7** | Benchmark og tuning | Algoritmevalg, B/oversampling, run-størrelse, antal I/O-tråde vs. sort-tråde vs. kompressorer, NUMA, bufferstørrelser. Kørsel ved 1 TB på maskinen med 128 kerner. | Benchmark-rapport (§8). |
 | **M8** | Dokumentation og GNU-patch | Opdateret `parsort.1` (ekstern algoritme, `-T`, `--compress-program`). TODO-opgave 2: et lille patch til GNU sort `--sort-algo`. | Reviewet. |
 
@@ -614,7 +621,7 @@ bench/
 
 * **Datasæt:** (a) tilfældig ASCII med 20 tegn (designmålet); (b) URL'er/stier; (c) Zipf;
   (d) sorteret/omvendt; (e) numeriske kolonner (`-t, -k2,2n`); (f) UTF-8 (locale). Størrelser:
-  RAM/4 (in-memory reference), 2×RAM, 10×RAM. På vb1 (4 GB) giver det 1, 8 og 40 GB. På
+  RAM/4 (in-memory reference), 2×RAM, 10×RAM. På en maskine med 4 GB giver det 1, 8 og 40 GB (brugerens maskine, manuel kørsel). På
   maskinen med 128 kerner op til 1 TB. Desuden `/tmp/big1..3`.
 * **Ekstern strong scaling:** fast input > RAM, P = 1, 2, 4, … 128. Rapportér T(P), speedup og
   effektivitet pr. fase (`--timing`: sampling, læs, sortér, skriv buckets, ventetid på
@@ -649,9 +656,9 @@ bench/
 | Hukommelse: ping-pong-halvdele, pS5's shadow-array, nøglearena og ventende outputblokke | Budgetmodel, der medregner det hele. Spill af outputblokke langt fremme. Zero-copy hvor muligt. |
 | Seriel outputskrivning | Er uundgåelig for én fil eller pipe. Holdes til ren sekventiel `write()` af store blokke. Måles mod skrivebåndbredden. |
 | PSS antager NUL-terminerede strenge og er ustabil | NUL-fri kodning, radix9 til binære data, og indeks/run-tie-break. |
-| Locale (`strxfrm`-størrelse, NUL, multibyte) | Hybrid-prefixnøgler, komparatortilstand som reference, rigtige locales på vb1. |
+| Locale (`strxfrm`-størrelse, NUL, multibyte) | Hybrid-prefixnøgler, komparatortilstand som reference, rigtige locales på brugerens maskine (manuel kørsel). |
 | Oprydning (tmp-filer og børneprocesser ved signal eller fejl) | Central registrering, signalhandler, `atexit`, kill og reaping af børn. Testet i §7.5–7.7. |
-| Målemiljø (lokalt: 2 kerner, ingen locales, ingen Boost) | Korrekthed lokalt med lille `-S`. Skalering og I/O på vb1 og den store maskine. |
+| Målemiljø (lokalt: 2 kerner, ingen locales, ingen Boost) | Korrekthed lokalt med lille `-S`. Skalering og I/O på brugerens maskine og den store maskine, kørt manuelt efter README. |
 
 ---
 

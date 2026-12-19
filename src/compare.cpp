@@ -19,6 +19,7 @@
 namespace parsort {
 
 Config g_cfg;
+bool g_tiny_chunks = false;
 
 bool blanks[256];
 bool nondictionary[256];

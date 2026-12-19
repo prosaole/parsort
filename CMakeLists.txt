@@ -17,7 +17,7 @@ if(PARSORT_SANITIZE)
 endif()
 
 find_package(Threads REQUIRED)
-find_package(OpenMP)
+find_package(OpenMP REQUIRED)
 
 add_executable(parsort
   src/main.cpp

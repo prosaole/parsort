@@ -76,6 +76,20 @@ for s in $SEEDS; do
             --locales "$LOCALES" ${EXTRA:+--extra "$EXTRA"} ${THREADS:+--threads "$THREADS"}; then ok; else bad "difftest seed $s"; fi
 done
 
+echo "== parallel code paths forced on small inputs (PARSORT_TINY_CHUNKS=1)"
+for s in $SEEDS; do
+    if PARSORT_TINY_CHUNKS=1 python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --cases $CASES \
+            --seed $((s + 100)) --locales "$LOCALES" --threads 1,2,3,4,7; then ok; else bad "difftest tiny seed $s"; fi
+done
+# large inputs with several thread counts
+python3 -I "$HERE/gen.py" --lines 300000 --kind mixed --seed 9 > "$T/in"
+for th in 1 2 3 8; do
+    for args in "" "-n" "-u" "-s -k2,2" "-r" "-f -u"; do
+        # shellcheck disable=SC2086
+        same "300k lines --parallel=$th" $args --parallel=$th
+    done
+done
+
 echo "------------------------------------------------------------"
 echo "PASSED: $PASS  FAILED: $FAIL"
 [ "$FAIL" -eq 0 ]

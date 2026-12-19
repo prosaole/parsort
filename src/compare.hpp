@@ -45,6 +45,10 @@ struct Config {
 
 extern Config g_cfg;
 
+// Test hook: PARSORT_TINY_CHUNKS=1 forces the parallel code paths even for
+// tiny inputs (thresholds of 1 line / few bytes).
+extern bool g_tiny_chunks;
+
 // character tables (inittables)
 extern bool blanks[256];
 extern bool nondictionary[256];

@@ -2,6 +2,7 @@
 #include "io.hpp"
 #include "options.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -11,10 +12,36 @@
 
 namespace parsort {
 
-static void read_fd_all(int fd, std::vector<char>& buf, const char* name) {
+// Read a whole fd.  Regular files are read with parallel pread() (P threads,
+// disjoint byte ranges); pipes/ttys are read sequentially in large blocks.
+static void read_fd_all(int fd, std::vector<char>& buf, const char* name, int P) {
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
-        buf.reserve((size_t)st.st_size + 1);
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        off_t start = lseek(fd, 0, SEEK_CUR);
+        if (start < 0) start = 0;
+        size_t total = (size_t)(st.st_size > start ? st.st_size - start : 0);
+        buf.resize(total + 1);     // +1: room for a supplied final delimiter
+        bool fail = false;
+        int err = 0;
+        size_t chunk = (total + (size_t)P - 1) / (size_t)P;
+#pragma omp parallel for num_threads(P) schedule(static, 1)
+        for (int t = 0; t < P; ++t) {
+            size_t lo = (size_t)t * chunk, hi = std::min(total, lo + chunk);
+            while (lo < hi) {
+                ssize_t n = pread(fd, buf.data() + lo, hi - lo, start + (off_t)lo);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    if (n < 0) { fail = true; err = errno; }
+                    break;
+                }
+                lo += (size_t)n;
+            }
+        }
+        if (fail) die("read failed: %s: %s", name, strerror(err));
+        buf.resize(total);
+        // the file may have grown meanwhile: read any rest sequentially
+        lseek(fd, start + (off_t)total, SEEK_SET);
+    }
     size_t pos = buf.size();
     for (;;) {
         if (buf.capacity() - pos < (1u << 16)) buf.reserve(std::max(buf.capacity() * 2, pos + (1u << 20)));
@@ -30,7 +57,56 @@ static void read_fd_all(int fd, std::vector<char>& buf, const char* name) {
     buf.resize(pos);
 }
 
-void read_inputs(const std::vector<std::string>& files, InputData& in) {
+// Split BUF (which ends with EOL) into lines in parallel.  Pass 1 (read only)
+// finds each thread's first line start and counts lines; pass 2 writes the
+// Line descriptors at prefix-summed positions, replaces delimiters by NUL and
+// precomputes the first key position.
+static void split_lines(std::vector<char>& buf, std::vector<Line>& lines, int P) {
+    const char eol = g_cfg.eolchar;
+    char* base = buf.data();
+    const size_t n = buf.size();
+    if (n < (1u << 20) && !g_tiny_chunks) P = 1;
+    std::vector<size_t> first(P + 1), count(P + 1, 0);
+    const size_t chunk = (n + (size_t)P - 1) / (size_t)P;
+#pragma omp parallel for num_threads(P) schedule(static, 1)
+    for (int t = 0; t < P; ++t) {
+        size_t lo = std::min(n, (size_t)t * chunk), hi = std::min(n, lo + chunk);
+        size_t s = lo;
+        if (t > 0 && lo < n) {   // first line start >= lo
+            if (base[lo - 1] != eol) {
+                const char* e = (const char*)memchr(base + lo, eol, n - lo);
+                s = e ? (size_t)(e - base) + 1 : n;
+            }
+        }
+        first[t] = s;
+        size_t c = 0, p = s;
+        while (p < hi) {
+            const char* e = (const char*)memchr(base + p, eol, n - p);
+            ++c;
+            p = (size_t)(e - base) + 1;
+        }
+        count[t] = c;
+    }
+    std::vector<size_t> off(P + 1, 0);
+    for (int t = 0; t < P; ++t) off[t + 1] = off[t] + count[t];
+    size_t old = lines.size();
+    lines.resize(old + off[P]);
+#pragma omp parallel for num_threads(P) schedule(static, 1)
+    for (int t = 0; t < P; ++t) {
+        Line* out = lines.data() + old + off[t];
+        size_t p = first[t];
+        for (size_t c = 0; c < count[t]; ++c) {
+            char* e = (char*)memchr(base + p, eol, n - p);
+            *e = '\0';
+            Line l{base + p, (size_t)(e - (base + p)), nullptr, nullptr};
+            init_line_keys(l);
+            out[c] = l;
+            p = (size_t)(e - base) + 1;
+        }
+    }
+}
+
+void read_inputs(const std::vector<std::string>& files, InputData& in, int P) {
     const char eol = g_cfg.eolchar;
     // GNU checks that every input is readable before doing anything else.
     std::vector<int> fds;
@@ -41,53 +117,20 @@ void read_inputs(const std::vector<std::string>& files, InputData& in) {
     }
     for (size_t i = 0; i < files.size(); ++i) {
         auto buf = std::make_unique<std::vector<char>>();
-        read_fd_all(fds[i], *buf, files[i].c_str());
+        read_fd_all(fds[i], *buf, files[i].c_str(), P);
         if (fds[i] != STDIN_FILENO) close(fds[i]);
         if (buf->empty()) continue;
         if (buf->back() != eol) buf->push_back(eol);
-        char* p = buf->data();
-        char* end = p + buf->size();
-        while (p < end) {
-            char* e = (char*)memchr(p, eol, end - p);   // always found
-            *e = '\0';
-            Line l{p, (size_t)(e - p), nullptr, nullptr};
-            init_line_keys(l);
-            in.lines.push_back(l);
-            p = e + 1;
-        }
+        split_lines(*buf, in.lines, P);
         in.buffers.push_back(std::move(buf));
     }
 }
 
-namespace {
-struct OutBuf {
-    int fd;
-    const char* name;
-    std::vector<char> buf;
-    explicit OutBuf(int f, const char* n) : fd(f), name(n) { buf.reserve(1u << 20); }
-    void flush() {
-        const char* p = buf.data();
-        size_t n = buf.size();
-        while (n) {
-            ssize_t w = write(fd, p, n);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                die("write failed: %s: %s", name, strerror(errno));
-            }
-            p += w; n -= (size_t)w;
-        }
-        buf.clear();
-    }
-    void put(const char* s, size_t n, char eol) {
-        if (buf.size() + n + 1 > buf.capacity() && !buf.empty()) flush();
-        buf.insert(buf.end(), s, s + n);
-        buf.push_back(eol);
-        if (buf.size() >= (1u << 20)) flush();
-    }
-};
-} // namespace
 
-void write_output(const std::vector<Line>& lines, const char* outfile) {
+// Output: the sorted lines are cut into rounds of P blocks; P threads assemble
+// their blocks (memcpy + -u filtering) in parallel, then one writer thread
+// writes the blocks in order (sequential output, no seeks).
+void write_output(const std::vector<Line>& lines, const char* outfile, int P) {
     int fd = STDOUT_FILENO;
     const char* name = "standard output";
     if (outfile) {
@@ -95,16 +138,42 @@ void write_output(const std::vector<Line>& lines, const char* outfile) {
         if (fd < 0) die("open failed: %s: %s", outfile, strerror(errno));
         name = outfile;
     }
-    OutBuf out(fd, name);
-    const Line* saved = nullptr;
-    for (const Line& l : lines) {
-        if (g_cfg.unique) {
-            if (saved && compare(l, *saved) == 0) continue;
-            saved = &l;
+    const char eol = g_cfg.eolchar;
+    const bool unique = g_cfg.unique;
+    const size_t n = lines.size();
+    const size_t BLOCK = g_tiny_chunks ? 3 : (1u << 16);   // lines per block
+    if (n < 4 * BLOCK && !g_tiny_chunks) P = 1;
+    std::vector<std::vector<char>> blocks(P);
+    auto write_all = [&](const char* p, size_t len) {
+        while (len) {
+            ssize_t w = write(fd, p, len);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                die("write failed: %s: %s", name, strerror(errno));
+            }
+            p += w; len -= (size_t)w;
         }
-        out.put(l.text, l.len, g_cfg.eolchar);
+    };
+    for (size_t base = 0; base < n; base += BLOCK * (size_t)P) {
+#pragma omp parallel for num_threads(P) schedule(static, 1)
+        for (int t = 0; t < P; ++t) {
+            size_t lo = std::min(n, base + (size_t)t * BLOCK), hi = std::min(n, lo + BLOCK);
+            std::vector<char>& b = blocks[t];
+            b.clear();
+            size_t bytes = 0;
+            for (size_t i = lo; i < hi; ++i) bytes += lines[i].len + 1;
+            b.reserve(bytes);
+            for (size_t i = lo; i < hi; ++i) {
+                // -u keeps the first line of each run of equal lines.  The
+                // previous line is equal to the last kept one, so comparing
+                // with the predecessor is equivalent to GNU's saved_line.
+                if (unique && i > 0 && compare(lines[i], lines[i - 1]) == 0) continue;
+                b.insert(b.end(), lines[i].text, lines[i].text + lines[i].len);
+                b.push_back(eol);
+            }
+        }
+        for (int t = 0; t < P; ++t) write_all(blocks[t].data(), blocks[t].size());
     }
-    out.flush();
     if (outfile && close(fd) != 0) die("close failed: %s: %s", outfile, strerror(errno));
 }
 

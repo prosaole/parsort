@@ -6,6 +6,9 @@
 #include "compare.hpp"
 #include "options.hpp"
 #include "io.hpp"
+#include "psort.hpp"
+#include <omp.h>
+#include <thread>
 
 #include <algorithm>
 #include <cerrno>
@@ -60,23 +63,33 @@ int main(int argc, char** argv) {
 
     Options opt = parse_options(argc, argv);   // exits on error
 
+    int P = (int)opt.nthreads;
+    if (P <= 0) {
+        P = getenv("OMP_NUM_THREADS") ? omp_get_max_threads() : (int)std::thread::hardware_concurrency();
+        if (P <= 0) P = 1;
+    }
+    omp_set_dynamic(0);
+    g_tiny_chunks = getenv("PARSORT_TINY_CHUNKS") != nullptr;
+
     if (opt.checkonly) {
         if (opt.files.size() > 1)
             die("extra operand '%s' not allowed with -%c", opt.files[1].c_str(), opt.checkonly);
         if (opt.outfile)
             die("options '-%co' are incompatible", opt.checkonly);
         InputData in;
-        read_inputs(opt.files, in);
+        read_inputs(opt.files, in, P);
         bool ok = check_sorted(in.lines, opt.files[0].c_str(), opt.checkonly);
         return ok ? 0 : 1;
     }
 
     InputData in;
-    read_inputs(opt.files, in);   // checks all inputs readable (exit 2 otherwise)
+    read_inputs(opt.files, in, P);   // checks all inputs readable (exit 2 otherwise)
 
-    std::stable_sort(in.lines.begin(), in.lines.end(),
-                     [](const Line& a, const Line& b) { return compare(a, b) < 0; });
+    // Comparator mode: stable parallel sort with the ported GNU compare().
+    // (Byte-key/PSS fast path follows in later milestones.)
+    parallel_stable_sort(in.lines.data(), in.lines.size(),
+                         [](const Line& a, const Line& b) { return compare(a, b); }, P);
 
-    write_output(in.lines, opt.outfile);
+    write_output(in.lines, opt.outfile, P);
     return 0;
 }

@@ -1,0 +1,111 @@
+# parsort
+
+`parsort` skal blive et sorteringsværktøj, der giver samme output som GNU `sort`, byte for byte,
+men som skalerer med antallet af CPU'er uden en seriel slut-merge. Hele planen står i
+[docs/plan-parsort.md](docs/plan-parsort.md).
+
+## Status
+
+| Del | Status |
+|---|---|
+| M0: GNU sort-semantik (port af `compare()`/`keycompare()`, `begfield`/`limfield`, `-k -t -n -g -h -M -V -R -f -d -i -b -r -s -u -z -c -C -o -m`, `+POS`-syntaks, `--files0-from`, `--sort=`, sidste-instans-sammenligning, locale via `strcoll`/`xmemcoll0`) | **færdig, grøn** |
+| Byte-eksakt differentialtest mod GNU sort (fuzzing og målrettede tests) | **færdig, grøn** |
+| M1 (parallel I/O): parallel `pread` og linjeopdeling, stabil parallel sortering (multiway mergesort med eksakt, stabil opdeling og uden seriel slut-merge), output samlet parallelt og skrevet sekventielt | **færdig, grøn** |
+| PSS-motor (pS5/radix) med normaliserede nøgler, ekstern sortering (bucket-filer, `-T`, `--compress-program`) | ikke påbegyndt |
+
+Kendte afvigelser fra GNU sort:
+
+* `--debug` er ikke implementeret og giver exit 2.
+* `-R` bruger et andet hash end GNU (MD5), så den tilfældige rækkefølge er en anden. Garantierne er de samme: lige nøgler grupperes, og resultatet er deterministisk med `--random-source`.
+* `-m` sorterer i stedet for at merge. Resultatet er identisk, når input er sorteret, som `-m` forudsætter.
+* `-S`, `-T`, `--compress-program` og `--batch-size` accepteres, men alt sorteres foreløbig i RAM, så tmp-filer bruges ikke endnu.
+* Fejltekster begynder med `parsort:` og ikke `sort:`.
+* Hastighed: komparatortilstanden er i dag ca. 20–40 % langsommere end GNU sort pr. tråd. PSS-hurtigstien (M2 i planen) skal løse det.
+
+## Krav
+
+* Linux, g++ ≥ 9 (C++17), CMake ≥ 3.13 og OpenMP (følger med gcc).
+* Til test og benchmark: GNU coreutils `sort`, `python3`, `bc` og `cmp`.
+
+## Byg
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+# binær: build/parsort
+```
+
+Med sanitizers (til fejlsøgning):
+
+```sh
+cmake -S . -B build-asan -DPARSORT_SANITIZE=ON && cmake --build build-asan -j
+```
+
+## Test
+
+```sh
+# hurtig (ca. 1-2 min): målrettede tests + 2x400 tilfældige cases + parallelle stier
+test/run-diff.sh build/parsort quick
+
+# fuld (ca. 5-10 min): 10x2000 tilfældige cases i hver tilstand
+test/run-diff.sh build/parsort full
+
+# test også mod de locales, maskinen har (se `locale -a`), fx:
+LOCALES=C,C.UTF-8,da_DK.UTF-8,en_US.UTF-8 test/run-diff.sh build/parsort full
+
+# kun fuzzing, med valgfri seed og antal cases
+python3 -I test/difftest.py build/parsort --cases 5000 --seed 42 --locales C,C.UTF-8
+PARSORT_TINY_CHUNKS=1 python3 -I test/difftest.py build/parsort --cases 2000 --threads 1,2,3,8
+
+# via ctest
+cd build && ctest --output-on-failure
+```
+
+Fejlende cases gemmes i `/tmp/parsort-fail/case-N.{in,args,env}`. De kan genskabes sådan:
+`LC_ALL=<env> build/parsort <args> < case-N.in` sammenlignet med `sort <args> < case-N.in`.
+
+`PARSORT_TINY_CHUNKS=1` tvinger de parallelle kodestier i gang, også for meget små input. Det er
+kun til test.
+
+## Benchmark (køres manuelt på din maskine)
+
+```sh
+# 500 MB pr. datasæt, trådantal 1,2,4,...,nproc, C og C.UTF-8, bedste af 3
+bench/bench.sh build/parsort 500
+
+# større data / bestemte trådantal
+DATADIR=/stor/disk REPEAT=1 bench/bench.sh build/parsort 4000 1 2 4 8 16
+
+# kun bestemte datasæt
+KINDS="random20 urls" LOCALES=C bench/bench.sh build/parsort 1000
+```
+
+Scriptet genererer data med `test/gen.py` og tjekker først, at output er byte-identisk med GNU
+sort. Derefter skrives `bench-results.csv` med kolonnerne parsort-tid, GNU-tid, speedup i forhold
+til GNU og skalering T(1)/T(P). Send gerne CSV-filen og uddata fra `nproc`/`free -g` retur.
+
+Datasæt (`test/gen.py --kind`): `random20` (designmålet, ca. 20 tegn pr. linje), `urls` (lange
+fælles prefixer), `zipf` (mange dubletter), `numeric` (bruges med `-t, -k2,2n`), `sorted`,
+`reverse`, `mixed` og `fewdistinct`.
+
+## Struktur
+
+```
+src/                      parsort-kildekode
+  compare.{hpp,cpp}       port af GNU sorts sammenligningslogik (GPLv3+)
+  options.{hpp,cpp}       GNU-kompatibel optionsparsing
+  io.{hpp,cpp}            parallel indlæsning/linjeopdeling, parallel output-samling
+  psort.hpp               stabil parallel multiway mergesort (komparatortilstand)
+  gnulib/                 strnumcmp (fra gnulib) + shims
+test/                     differentialtest (difftest.py, run-diff.sh), datagenerator (gen.py)
+bench/bench.sh            benchmark mod GNU sort
+docs/plan-parsort.md      plan og milepæle
+third_party/parallel-string-sorting/   Bingmanns PSS (fork, med tlx) – motor fra M2
+reference/coreutils/      GNU sort.c og strnumcmp som reference (skrivebeskyttet)
+legacy/                   den tidligere parsort.cpp, man-side og testscripts
+```
+
+## Licens
+
+GPLv3+. Der er kode fra GNU coreutils/gnulib og Bingmanns parallel-string-sorting (GPLv3).
+tlx er under BSL-1.0.

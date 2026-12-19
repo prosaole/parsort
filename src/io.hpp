@@ -14,9 +14,9 @@ struct InputData {
 
 // Read all FILES ("-" = stdin) in order.  Every record's delimiter is replaced
 // by '\0' (GNU does the same), a missing final delimiter is supplied.
-void read_inputs(const std::vector<std::string>& files, InputData& in);
+void read_inputs(const std::vector<std::string>& files, InputData& in, int nthreads);
 
 // Write LINES (honouring -u) to OUTFILE or stdout.
-void write_output(const std::vector<Line>& lines, const char* outfile);
+void write_output(const std::vector<Line>& lines, const char* outfile, int nthreads);
 
 } // namespace parsort
