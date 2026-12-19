@@ -51,7 +51,7 @@ best_time() {   # best_time CMD... ; prints best wall time of REPEAT runs
 
 args_for() { case $1 in numeric) echo "-t, -k2,2n";; *) echo "";; esac; }
 
-MACHINE="$(uname -srm), nproc=$NPROC, $(grep MemTotal /proc/meminfo | tr -s ' '), $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), swap used: $(free -m | awk '/Swap/{print $3}') MB"
+MACHINE="$(uname -srm), nproc=$NPROC, $(grep MemTotal /proc/meminfo | tr -s ' '), $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), physical cores: $(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l), loadavg: $(cut -d' ' -f1-3 /proc/loadavg), swap used: $(free -m | awk '/Swap/{print $3}') MB"
 echo "machine: $MACHINE"
 # Columns:
 #  parsort_s/gnu_s     best wall time;  speedup_vs_gnu = gnu_s/parsort_s;  parsort_scaling = T(1)/T(P)

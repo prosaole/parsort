@@ -1,16 +1,20 @@
 # Plan: parsort, en parallel GNU sort-erstatning
 
 > **Status (2026-12-19):**
-> * **Færdigt (alt grønt i differentialtesten mod GNU sort):**
->   * M0: en enkelttrådet reference-sti, der porterer GNU sorts `compare()`/`keycompare()`.
+> * **Færdigt (alt grønt og byte-identisk med GNU sort i testene):**
+>   * M0: korrekt reference-sti.
 >   * Parallel I/O.
->   * M2: PSS/tlx-motoren. Den har en zero-copy-sti i C-locale og nøgler, der sorteres med
->     `memcmp`, for alle GNU-optioner undtagen `-V` og `-R`. Locale håndteres med `strxfrm`,
->     og resultatet kontrolleres med `strcoll`, fordi glibcs `strxfrm` og `strcoll` kan være
->     uenige. Komparatortilstanden er fallback.
-> * **Ikke bygget endnu:** ekstern sortering med bucket-filer, `-T` og `--compress-program`, samt
->   parallel `-c`.
-> * Benchmarks køres manuelt på brugerens maskine (se README.md). Der er ingen adgang til `vb1`.
+>   * M2: PSS/tlx-motor med normaliserede nøgler.
+>   * M3: ekstern bucket-sortering med kun sekventiel tmp-I/O, `-T` og standard-`-S` som GNU.
+>   * M4: `--compress-program`.
+>   * M5: `-m` i flere niveauer, streaming `-c`, `--debug`, `-R` som GNU, oprydning ved
+>     signaler og lave ulimits.
+> * **Forenklinger, der skal optimeres senere (hastighed er parkeret efter brugerens ønske):**
+>   * Den eksterne sti behandler tmp-filer med én tråd ad gangen.
+>   * For store buckets merges fra deres sorterede stykker i stedet for at blive delt op igen
+>     (re-split).
+>   * `-c` er ikke parallel.
+> * Benchmarks køres manuelt på brugerens maskine (se README.md).
 
 *Udarbejdet 2026-12-19 på grundlag af `3f772936-til-claude.zip`. Revideret efter brugerens
 instruks: Timo Bingmanns parallel-string-sorting (PSS) skal være sorteringsmotoren. Revideret

@@ -1,6 +1,7 @@
 // io.cpp - input reading and output writing (M0 reference implementation).
 #include "io.hpp"
 #include "options.hpp"
+#include "debug.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -62,7 +63,7 @@ static void read_fd_all(int fd, CharBuf& buf, const char* name, int P) {
 // finds each thread's first line start and counts lines; pass 2 writes the
 // Line descriptors at prefix-summed positions, replaces delimiters by NUL and
 // precomputes the first key position.
-static void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
+void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
     const char eol = g_cfg.eolchar;
     char* base = buf.data();
     const size_t n = buf.size();
@@ -134,31 +135,67 @@ void read_inputs(const std::vector<std::string>& files, InputData& in, int P) {
 // Output: the sorted lines are cut into rounds of P blocks; P threads assemble
 // their blocks (memcpy + -u filtering) in parallel, then one writer thread
 // writes the blocks in order (sequential output, no seeks).
-void write_output(const LineVec& lines, const char* outfile, int P) {
-    int fd = STDOUT_FILENO;
-    const char* name = "standard output";
+Output::Output(const char* outfile) : outfile_(outfile) {
     if (outfile) {
-        fd = open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (fd < 0) die("open failed: %s: %s", outfile, strerror(errno));
-        name = outfile;
+        fd_ = open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd_ < 0) die("open failed: %s: %s", outfile, strerror(errno));
+        name_ = outfile;
     }
+}
+
+void Output::write_all(const char* p, size_t len) {
+    while (len) {
+        ssize_t w = write(fd_, p, len);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            die("write failed: %s: %s", name_, strerror(errno));
+        }
+        p += w; len -= (size_t)w;
+    }
+}
+
+// is LINE a duplicate of the previously emitted line (-u)?
+bool Output::dup_of_saved(const Line& l) {
+    return have_saved_ && compare(l, saved_) == 0;
+}
+
+void Output::save(const Line& l) {
+    saved_text_.assign(l.text, l.len);
+    saved_text_.push_back('\0');
+    saved_ = Line{saved_text_.data(), l.len, nullptr, nullptr};
+    init_line_keys(saved_);
+    have_saved_ = true;
+}
+
+void Output::emit(const Line* lines, size_t n, int P) {
+    if (n == 0) return;
     const char eol = g_cfg.eolchar;
     const bool unique = g_cfg.unique;
-    const size_t n = lines.size();
+    if (g_debug && !outfile_) {   // GNU: debug annotations only on standard output
+        std::string o;
+        for (size_t i = 0; i < n; ++i) {
+            if (unique) {
+                if (dup_of_saved(lines[i])) continue;
+                save(lines[i]);
+            }
+            debug_line_output(o, lines[i]);
+            if (o.size() > (1u << 20)) { write_all(o.data(), o.size()); o.clear(); }
+        }
+        write_all(o.data(), o.size());
+        return;
+    }
+    size_t start = 0;
+    if (unique) {   // first line: compare with the last line of the previous emit
+        if (dup_of_saved(lines[0])) {
+            // skip all leading lines equal to the saved one
+            while (start < n && compare(lines[start], saved_) == 0) ++start;
+            if (start == n) return;
+        }
+    }
     const size_t BLOCK = g_tiny_chunks ? 3 : (1u << 16);   // lines per block
     if (n < 4 * BLOCK && !g_tiny_chunks) P = 1;
     std::vector<std::vector<char>> blocks(P);
-    auto write_all = [&](const char* p, size_t len) {
-        while (len) {
-            ssize_t w = write(fd, p, len);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                die("write failed: %s: %s", name, strerror(errno));
-            }
-            p += w; len -= (size_t)w;
-        }
-    };
-    for (size_t base = 0; base < n; base += BLOCK * (size_t)P) {
+    for (size_t base = start; base < n; base += BLOCK * (size_t)P) {
 #pragma omp parallel for num_threads(P) schedule(static, 1)
         for (int t = 0; t < P; ++t) {
             size_t lo = std::min(n, base + (size_t)t * BLOCK), hi = std::min(n, lo + BLOCK);
@@ -171,14 +208,27 @@ void write_output(const LineVec& lines, const char* outfile, int P) {
                 // -u keeps the first line of each run of equal lines.  The
                 // previous line is equal to the last kept one, so comparing
                 // with the predecessor is equivalent to GNU's saved_line.
-                if (unique && i > 0 && compare(lines[i], lines[i - 1]) == 0) continue;
+                if (unique && i > start && compare(lines[i], lines[i - 1]) == 0) continue;
                 b.insert(b.end(), lines[i].text, lines[i].text + lines[i].len);
                 b.push_back(eol);
             }
         }
         for (int t = 0; t < P; ++t) write_all(blocks[t].data(), blocks[t].size());
     }
-    if (outfile && close(fd) != 0) die("close failed: %s: %s", outfile, strerror(errno));
+    if (unique) save(lines[n - 1]);
+}
+
+void Output::close_output() {
+    if (outfile_ && fd_ >= 0) {
+        if (::close(fd_) != 0) die("close failed: %s: %s", outfile_, strerror(errno));
+        fd_ = -1;
+    }
+}
+
+void write_output(const LineVec& lines, const char* outfile, int P) {
+    Output out(outfile);
+    out.emit(lines.data(), lines.size(), P);
+    out.close_output();
 }
 
 } // namespace parsort

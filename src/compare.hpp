@@ -120,7 +120,9 @@ int xmemcoll0(const char* s1, size_t s1size, const char* s2, size_t s2size);
 int filenvercmp(const char* a, ptrdiff_t alen, const char* b, ptrdiff_t blen);
 bool default_key_compare(const KeyField& key);
 bool key_numeric(const KeyField& key);
-int getmonth(const char* month);
+int getmonth(const char* month, char** ea = nullptr);
+char traverse_raw_number(const char** number);
+extern char unit_order[256];
 int find_unit_order(const char* number);
 
 } // namespace parsort

@@ -2,6 +2,7 @@
 // (GPLv3+).
 #include "options.hpp"
 #include "compare.hpp"
+#include "debug.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -299,7 +300,8 @@ Options parse_options(int argc, char** argv) {
             opt.compress_program = optarg;
             break;
         case DEBUG_PROGRAM_OPTION:
-            die("--debug is not supported yet");
+            g_debug = true;
+            break;
         case FILES0_FROM_OPTION:
             files_from = optarg;
             break;
@@ -442,7 +444,9 @@ Options parse_options(int argc, char** argv) {
         }
         need_random |= key.random;
     }
+    bool gkey_only = false;
     if (keys.empty() && !default_key_compare(gkey)) {
+        gkey_only = true;
         keys.push_back(gkey);
         need_random |= gkey.random;
     }
@@ -457,6 +461,11 @@ Options parse_options(int argc, char** argv) {
         }
     }
 
+    if (g_debug) {
+        if (opt.checkonly || opt.outfile)
+            die("options '-%c --debug' are incompatible", opt.checkonly ? opt.checkonly : 'o');
+        debug_warnings(gkey, gkey_only);
+    }
     g_cfg.reverse = gkey.reverse;
     if (need_random) {
         if (random_source) read_random_source(random_source);

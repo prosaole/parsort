@@ -22,7 +22,9 @@ men som skalerer med antallet af CPU'er uden en seriel slut-merge. Hele planen s
 | Byte-eksakt differentialtest mod GNU sort (fuzzing og målrettede tests) | **færdig, grøn** |
 | M1 (parallel I/O): parallel `pread` og linjeopdeling, stabil parallel sortering (multiway mergesort med eksakt, stabil opdeling og uden seriel slut-merge), output samlet parallelt og skrevet sekventielt | **færdig, grøn** |
 | M2: PSS/tlx-motor (Bingmanns pS5 og sekventiel string radix/mkqs fra tlx) med zero-copy i C-locale og normaliserede, memcmp-sortérbare nøgler for `-k -t -n -g -h -M -f -d -i -b -r -s -u` og locale (`strxfrm`); komparatortilstand som fallback (`-V`, `-R`, NUL i locale-nøgler) | **færdig, grøn** |
-| Ekstern sortering (bucket-filer, `-T`, `--compress-program`) | ikke påbegyndt |
+| M3: ekstern sortering for data større end `-S` (standard-`-S` som GNU: tilgængelig RAM eller 1/8 af RAM, højst 3/4 af RAM og rlimit/2). Input læses i bidder; hver bid sorteres og deles ved splittere i bucket-stykker, der skrives sekventielt til `$TMPDIR` eller flere `-T`-mapper. Bucket for bucket læses stykkerne sekventielt, sorteres stabilt (eller merges i flere niveauer, hvis bucket'en er for stor) og skrives i rækkefølge. Der seekes ikke i tmp-filer, og `-o` kan være lig input | **færdig, grøn** |
+| M4: `--compress-program` (én proces pr. åben tmp-fil, `PROG -d` ved læsning; afbrydes med SIGPIPE ved manglende program som GNU; exit 2 ved "terminated abnormally") | **færdig, grøn** |
+| M5: ægte `-m` (k-vejs merge, flere niveauer med `--batch-size`, kopierer input først hvis output er et af inputtene), streaming `-c`/`-C`, `--debug` (stdout byte-identisk), `-R` byte-identisk med GNU ved `--random-source` (MD5 som GNU), oprydning af tmp-filer og kompressorprocesser ved exit og signaler, lav `ulimit -n` | **færdig, grøn** |
 
 ### Motorer (vælges automatisk; `PARSORT_VERBOSE=1` viser valget og tid pr. fase)
 
@@ -45,12 +47,11 @@ altid GNU-identisk; kun hastigheden falder i de tilfælde.
 
 Kendte afvigelser fra GNU sort:
 
-* `--debug` er ikke implementeret og giver exit 2.
-* `-R` bruger et andet hash end GNU (MD5), så den tilfældige rækkefølge er en anden. Garantierne er de samme: lige nøgler grupperes, og resultatet er deterministisk med `--random-source`.
-* `-m` sorterer i stedet for at merge. Resultatet er identisk, når input er sorteret, som `-m` forudsætter.
-* `-S`, `-T`, `--compress-program` og `--batch-size` accepteres, men alt sorteres foreløbig i RAM, så tmp-filer bruges ikke endnu.
-* Fejltekster begynder med `parsort:` og ikke `sort:`.
-* Hastighed (2 vCPU, 63 MB / 3M linjer): C-locale er 2,7x hurtigere end GNU sort med 1 tråd og 1,9x med 2 tråde. I en_US.UTF-8 er parsort på niveau med GNU (strxfrm er dyrt). Komparatortilstanden (`-V`, `-R`) er ca. 20–40 % langsommere end GNU pr. tråd.
+* `-R` uden `--random-source` bruger tilfældige bytes, så rækkefølgen er tilfældig (ligesom GNU). Med `--random-source=FIL` er output byte-identisk.
+* Fejltekster begynder med `parsort:` og ikke `sort:`. `--debug`-advarslerne på stderr følger GNU 9.4's ordlyd; stdout er byte-identisk.
+* Med en kompressor, der fejler, afslutter parsort med en fejl ligesom GNU. Om exit-koden bliver 2 eller 141 (SIGPIPE), afhænger af timing, hos GNU såvel som hos parsort.
+* `-c`/`-C` er streaming, men endnu ikke parallel. Den eksterne sti læser og skriver tmp-filer med én tråd ad gangen (korrekthed først).
+* Hastighed er parkeret, indtil alt virker.
 
 ## Krav
 
@@ -89,6 +90,18 @@ Private locales uden root: `make test-locales` bygger en_US og da_DK med `locale
 dem via `LOCPATH`.
 
 ## Test
+
+`make test` kører det hele med timeouts pr. trin:
+
+* fuzzing mod GNU sort;
+* ekstern sti med lille `-S` (300 B–4 KB), 1–3 `-T`-mapper, `--batch-size 2`, `--compress-program` (cat-wrapper, gzip, zstd);
+* `-m` på forhåndssorterede filer, filer uden afsluttende newline og tomme filer;
+* linjer, der er længere end `-S`, og lav `ulimit -n`;
+* fejlende og manglende kompressor, SIGTERM midt i en ekstern sortering (ingen tmp-filer eller børneprocesser må blive tilbage);
+* et LD_PRELOAD-tjek (`test/seekcheck.c`) af, at tmp-filer kun tilgås sekventielt (0 seeks);
+* enhedstest af nøglekodningen og skaleringstesten.
+
+`make test-quick` tager ca. 1–2 minutter.
 
 ```sh
 # hurtig (ca. 1-2 min): målrettede tests + 2x400 tilfældige cases + parallelle stier

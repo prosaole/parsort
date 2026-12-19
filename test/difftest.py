@@ -158,7 +158,7 @@ def rnd_args(r, nul_mode):
 
 
 def run(prog, args, data, env, path=None):
-    cmd = [prog] + args + ([path] if path else [])
+    cmd = [prog] + args + (path if isinstance(path, list) else ([path] if path else []))
     try:
         p = subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            env=env, timeout=120)
@@ -208,8 +208,40 @@ def main():
         pargs = list(args) + extra
         if threads:
             pargs += ["--parallel", r.choice(threads)]
-        g = run(a.sort, args, data, env)
-        p = run(a.parsort, pargs, data, env)
+        files = None
+        mode = r.random()
+        has_check = any(x in ("-c", "-C", "--check=quiet") for x in args)
+        if mode < 0.35 and not has_check:
+            # input as 1-3 files (random split; files may be empty or lack the
+            # final delimiter); 1/3 of these: -m on files pre-sorted by GNU sort
+            eol = b"\0" if nul_mode else b"\n"
+            parts = data.split(eol)
+            nf = r.randint(1, 3)
+            cuts = sorted(r.randint(0, len(parts)) for _ in range(nf - 1))
+            chunks, prev = [], 0
+            for c in cuts + [len(parts)]:
+                chunks.append(eol.join(parts[prev:c]))
+                prev = c
+            tdir = os.path.join(a.keep, "work")
+            os.makedirs(tdir, exist_ok=True)
+            files = []
+            merge = mode < 0.12
+            for fi, ch in enumerate(chunks):
+                fn = os.path.join(tdir, "in%d" % fi)
+                if merge:
+                    gs = run(a.sort, args, ch, env)
+                    ch = gs[1]
+                elif ch and r.random() < 0.7:
+                    ch += eol
+                with open(fn, "wb") as f:
+                    f.write(ch)
+                files.append(fn)
+            if merge:
+                args = args + ["-m"]
+                pargs = pargs + ["-m"]
+            data = b""
+        g = run(a.sort, args, data, env, files)
+        p = run(a.parsort, pargs, data, env, files)
         ok = (g[0] == p[0] and g[1] == p[1])
         if ok and g[0] == 1:   # -c disorder message must match too
             ok = norm_stderr(g[2], a.sort) == norm_stderr(p[2], a.parsort)
@@ -223,6 +255,10 @@ def main():
         base = os.path.join(a.keep, "case-%d" % case)
         with open(base + ".in", "wb") as f:
             f.write(data)
+        if files:
+            import shutil
+            for fi, fn in enumerate(files):
+                shutil.copy(fn, base + ".file%d" % fi)
         with open(base + ".args", "w") as f:
             f.write(" ".join(shlex.quote(x) for x in args) + "\n")
         with open(base + ".env", "w") as f:

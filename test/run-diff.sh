@@ -102,6 +102,90 @@ for s in $SEEDS; do
     if PARSORT_TINY_CHUNKS=1 timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/seed-$s" --cases $CASES \
             --seed $((s + 100)) --locales "$LOCALES" --threads 1,2,3,4,7; then ok; else bad "difftest tiny seed $s"; fi
 done
+echo "$(date +%T) == external sort (small -S), -T, --batch-size, --compress-program"
+EXT_TMP=$T/exttmp; mkdir -p "$EXT_TMP/a" "$EXT_TMP/b" "$EXT_TMP/c"
+ZIP=""; for z in zstd gzip; do command -v $z >/dev/null 2>&1 && ZIP="$ZIP $z"; done
+EXTCASES=$((CASES / 2))
+i=0
+for ex in "-S 1K" "-S 300b" "-S 4K -T $EXT_TMP/a -T $EXT_TMP/b -T $EXT_TMP/c" \
+          "-S 2K --batch-size 2" "B1:-S 3K --batch-size 2" "B1:-S 1K" \
+          "-S 2K --compress-program=$HERE/compress-cat.sh" $(for z in $ZIP; do echo "-S_2K_--compress-program=$z"; done); do
+    ex=${ex//_/ }
+    envb=""
+    case $ex in B1:*) envb="PARSORT_BUCKETS=1"; ex=${ex#B1:};; esac
+    i=$((i + 1))
+    if env $envb TMPDIR="$EXT_TMP" timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" \
+            --keep "$FAILDIR/ext-$i" --cases $EXTCASES --seed $((300 + i)) --locales "$LOCALES" --extra "$ex"; then ok
+    else bad "difftest external: $envb $ex"; fi
+done
+# no temporary files may be left behind
+left=$(find "$EXT_TMP" -type f | wc -l)
+[ "$left" -eq 0 ] && ok || bad "external sort left $left temporary files in $EXT_TMP"
+
+# sequential tmp I/O only: LD_PRELOAD shim logs seeks/pread/pwrite on tmp files
+SK=$T/seekcheck.so
+if cc -shared -fPIC -O2 -o "$SK" "$HERE/seekcheck.c" -ldl 2>/dev/null; then
+    python3 -I "$HERE/gen.py" --lines 20000 --kind mixed --seed 3 > "$T/sk.in"
+    rm -f "$T/sk.log"
+    for ex in "-S 4K" "-S 2K --batch-size 2" "-S 8K -k2,2n" "-m"; do
+        # shellcheck disable=SC2086
+        if [ "$ex" = "-m" ]; then
+            LC_ALL=C "$SORT" "$T/sk.in" > "$T/sk.s1"; cp "$T/sk.s1" "$T/sk.s2"
+            SEEKCHECK_DIR="$EXT_TMP" SEEKCHECK_LOG="$T/sk.log" LD_PRELOAD="$SK" TMPDIR="$EXT_TMP" \
+                LC_ALL=C "$P" -m --batch-size 2 "$T/sk.s1" "$T/sk.s2" "$T/sk.s1" > /dev/null
+        else
+            SEEKCHECK_DIR="$EXT_TMP" SEEKCHECK_LOG="$T/sk.log" LD_PRELOAD="$SK" TMPDIR="$EXT_TMP" \
+                PARSORT_BUCKETS=${PB:-2} LC_ALL=C "$P" $ex "$T/sk.in" > /dev/null
+        fi
+    done
+    n=$( [ -f "$T/sk.log" ] && wc -l < "$T/sk.log" || echo 0)
+    [ "$n" -eq 0 ] && ok || { bad "seeks in temporary files: $n (see $FAILDIR/seeks.log)"; cp "$T/sk.log" "$FAILDIR/seeks.log"; }
+    # positive control: the shim must see a pread on a file in that directory
+    cp "$T/sk.in" "$EXT_TMP/control"; rm -f "$T/sk.log"
+    SEEKCHECK_DIR="$EXT_TMP" SEEKCHECK_LOG="$T/sk.log" LD_PRELOAD="$SK" LC_ALL=C "$P" "$EXT_TMP/control" > /dev/null
+    [ -s "$T/sk.log" ] && ok || bad "seek-check shim does not work (positive control)"
+    rm -f "$EXT_TMP/control"
+else
+    echo "(no C compiler: seek check skipped)"
+fi
+
+# failing / missing compressor: must fail (exit != 0) and leave no temporary files
+python3 -I "$HERE/gen.py" --lines 5000 --kind random20 --seed 4 > "$T/cf.in"
+for prog in "$HERE/compress-fail.sh" /nonexistent/compressor; do
+    TMPDIR="$EXT_TMP" timeout "$STEP_TIMEOUT" "$P" -S 2K --compress-program="$prog" "$T/cf.in" > /dev/null 2>&1; pr=$?
+    TMPDIR="$EXT_TMP" timeout "$STEP_TIMEOUT" "$SORT" -S 2K --compress-program="$prog" "$T/cf.in" > /dev/null 2>&1; gr=$?
+    left=$(find "$EXT_TMP" -type f | wc -l)
+    if [ "$pr" -ne 0 ] && [ "$gr" -ne 0 ] && [ "$left" -eq 0 ]; then ok
+    else bad "compressor $prog: parsort rc=$pr gnu rc=$gr, $left tmp files left"; fi
+    find "$EXT_TMP" -type f -delete
+done
+
+# killed by a signal in the middle of an external sort: no tmp files, no children
+python3 -I "$HERE/gen.py" --lines 200000 --kind random20 --seed 5 > "$T/sig.in"
+TMPDIR="$EXT_TMP" "$P" -S 64K --compress-program="$HERE/compress-slow.sh" "$T/sig.in" > /dev/null 2>&1 &
+pid=$!
+sleep 1
+kill -TERM $pid 2>/dev/null; wait $pid 2>/dev/null
+sleep 0.5
+left=$(find "$EXT_TMP" -type f | wc -l)
+kids=$(pgrep -f compress-slow.sh | wc -l)
+[ "$left" -eq 0 ] && [ "$kids" -eq 0 ] && ok || bad "after SIGTERM: $left tmp files, $kids compressor processes left"
+find "$EXT_TMP" -type f -delete
+
+# lines longer than -S, empty input files, missing final newline, low fd limit
+python3 -I -c 'import sys; sys.stdout.write("".join(("x"*20000 if i%7==0 else str(i*7919%1000))+"\n" for i in range(300)))' > "$T/long.in"
+printf 'b\na' > "$T/nonl.in"; : > "$T/empty.in"
+for ex in "-S 1K" "-S 1K -u" "-S 1K -r -s -k1,1"; do
+    # shellcheck disable=SC2086
+    g=$(LC_ALL=C "$SORT" $ex "$T/long.in" "$T/empty.in" "$T/nonl.in" | md5sum)
+    # shellcheck disable=SC2086
+    p=$(TMPDIR="$EXT_TMP" LC_ALL=C "$P" $ex "$T/long.in" "$T/empty.in" "$T/nonl.in" | md5sum)
+    [ "$g" = "$p" ] && ok || bad "long lines/empty/no-newline files ($ex)"
+done
+g=$(LC_ALL=C "$SORT" "$T/sig.in" | md5sum)
+p=$( (ulimit -n 20; TMPDIR="$EXT_TMP" PARSORT_BUCKETS=1 LC_ALL=C "$P" -S 32K "$T/sig.in") | md5sum)
+[ "$g" = "$p" ] && ok || bad "external sort with ulimit -n 20"
+
 echo "$(date +%T) == engine forced: normalized keys (PARSORT_ENGINE=keys) and comparator mode"
 for eng in keys compare; do
     if PARSORT_ENGINE=$eng timeout $((STEP_TIMEOUT * 4)) python3 -I "$HERE/difftest.py" "$P" --sort "$SORT" --keep "$FAILDIR/engine-$eng" \

@@ -5,6 +5,7 @@
 // inittables) and gnulib memcoll.c / filevercmp.c.  GPLv3+.
 #include "compare.hpp"
 #include "gnulib/strnumcmp.h"
+#include "md5.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -164,7 +165,7 @@ static int general_numcompare(const char* sa, const char* sb) {
             : nan_compare(a, b));
 }
 
-static char unit_order[256];
+char unit_order[256];
 static struct UnitInit {
     UnitInit() {
         const char* u = "KMGTPEZYRQ";
@@ -175,7 +176,7 @@ static struct UnitInit {
 
 static inline bool c_isdigit(int c) { return '0' <= c && c <= '9'; }
 
-static char traverse_raw_number(const char** number) {
+char traverse_raw_number(const char** number) {
     const char* p = *number;
     char ch;
     char max_digit = '\0';
@@ -211,7 +212,7 @@ static int human_numcompare(const char* a, const char* b) {
     return diff ? diff : strnumcmp(a, b, g_cfg.decimal_point, g_cfg.thousands_sep);
 }
 
-int getmonth(const char* month) {
+int getmonth(const char* month, char** ea) {
     size_t lo = 0, hi = 12;
     while (blanks[to_uchar(*month)]) month++;
     do {
@@ -219,7 +220,7 @@ int getmonth(const char* month) {
         const char* m = month;
         const char* n = monthtab[ix].name.c_str();
         for (;; m++, n++) {
-            if (!*n) return monthtab[ix].val;
+            if (!*n) { if (ea) *ea = (char*)m; return monthtab[ix].val; }
             if (to_uchar(fold_toupper[to_uchar(*m)]) < to_uchar(*n)) { hi = ix; break; }
             else if (to_uchar(fold_toupper[to_uchar(*m)]) > to_uchar(*n)) { lo = ix + 1; break; }
         }
@@ -327,45 +328,61 @@ int filenvercmp(const char* a, ptrdiff_t alen, const char* b, ptrdiff_t blen) {
 }
 
 // ---------------------------------------------------------------------------
-// -R: salted hash (cannot match GNU's random output; only the grouping of
-// equal keys and the deterministic tie-break are reproduced).
-// ---------------------------------------------------------------------------
-static void salted_hash(const char* s, size_t n, uint64_t out[2]) {
-    uint64_t h1 = 0xcbf29ce484222325ULL, h2 = 0x84222325cbf29ce4ULL;
-    for (int i = 0; i < 16; ++i) {
-        h1 = (h1 ^ g_cfg.random_salt[i]) * 0x100000001b3ULL;
-        h2 = (h2 ^ g_cfg.random_salt[15 - i]) * 0x100000001b3ULL;
-    }
-    for (size_t i = 0; i < n; ++i) {
-        h1 = (h1 ^ (unsigned char)s[i]) * 0x100000001b3ULL;
-        h2 = (h2 + (unsigned char)s[i] + 1) * 0x9E3779B97F4A7C15ULL;
-        h2 ^= h2 >> 29;
-    }
-    h1 ^= h1 >> 33; h1 *= 0xff51afd7ed558ccdULL; h1 ^= h1 >> 33;
-    out[0] = h1; out[1] = h2;
-}
-
-static int compare_random(const char* ta, size_t lena, const char* tb, size_t lenb) {
-    std::string xa, xb;
-    const char* ha = ta; size_t hla = lena;
-    const char* hb = tb; size_t hlb = lenb;
+// -R: port of GNU sort's compare_random(): MD5 of (16 random bytes + key),
+// keys transformed with strxfrm() segment by segment in a hard locale; ties
+// (checksum collisions) broken by the transformed bytes.  With
+// --random-source=FILE the output is byte-identical to GNU sort.
+static int compare_random(const char* texta, size_t lena, const char* textb, size_t lenb) {
+    int xfrm_diff = 0;
+    Md5 s[2];
+    s[0].update(g_cfg.random_salt, sizeof g_cfg.random_salt);
+    s[1] = s[0];
+    std::string buf;
     if (g_cfg.hard_LC_COLLATE) {
-        auto xfrm = [](const char* s, std::string& out) {
-            size_t n = strxfrm(nullptr, s, 0);
-            out.resize(n + 1);
-            strxfrm(&out[0], s, n + 1);
-            out.resize(n);
-        };
-        xfrm(ta, xa); xfrm(tb, xb);
-        ha = xa.data(); hla = xa.size(); hb = xb.data(); hlb = xb.size();
+        const char* lima = texta + lena;
+        const char* limb = textb + lenb;
+        while (true) {
+            std::string xa, xb;
+            size_t sizea = 0, sizeb = 0;
+            if (texta < lima) {
+                size_t n = strxfrm(nullptr, texta, 0);
+                xa.resize(n + 1);
+                strxfrm(&xa[0], texta, n + 1);
+                sizea = n + 1;              // includes the NUL, as in GNU
+            }
+            if (textb < limb) {
+                size_t n = strxfrm(nullptr, textb, 0);
+                xb.resize(n + 1);
+                strxfrm(&xb[0], textb, n + 1);
+                sizeb = n + 1;
+            }
+            if (texta < lima) texta += strlen(texta) + 1;
+            if (textb < limb) textb += strlen(textb) + 1;
+            if (!(texta < lima || textb < limb)) {
+                buf = xa + xb;
+                lena = sizea; lenb = sizeb;
+                texta = buf.data(); textb = buf.data() + sizea;
+                break;
+            }
+            s[0].update(xa.data(), sizea);
+            s[1].update(xb.data(), sizeb);
+            if (!xfrm_diff) {
+                xfrm_diff = memcmp(xa.data(), xb.data(), std::min(sizea, sizeb));
+                if (!xfrm_diff) xfrm_diff = (sizea > sizeb) - (sizea < sizeb);
+            }
+        }
     }
-    uint64_t da[2], db[2];
-    salted_hash(ha, hla, da);
-    salted_hash(hb, hlb, db);
-    if (da[0] != db[0]) return da[0] < db[0] ? -1 : 1;
-    if (da[1] != db[1]) return da[1] < db[1] ? -1 : 1;
-    int diff = memcmp(ha, hb, std::min(hla, hlb));
-    if (!diff) diff = (hla > hlb) - (hla < hlb);
+    unsigned char dig[2][16];
+    s[0].update(texta, lena); s[0].finish(dig[0]);
+    s[1].update(textb, lenb); s[1].finish(dig[1]);
+    int diff = memcmp(dig[0], dig[1], 16);
+    if (!diff) {
+        if (!xfrm_diff) {
+            xfrm_diff = memcmp(texta, textb, std::min(lena, lenb));
+            if (!xfrm_diff) xfrm_diff = (lena > lenb) - (lena < lenb);
+        }
+        diff = xfrm_diff;
+    }
     return diff;
 }
 
@@ -432,7 +449,7 @@ int keycompare(const Line& a, const Line& b) {
             if (key->numeric) diff = numcompare(ta, tb);
             else if (key->general_numeric) diff = general_numcompare(ta, tb);
             else if (key->human_numeric) diff = human_numcompare(ta, tb);
-            else if (key->month) diff = getmonth(ta) - getmonth(tb);
+            else if (key->month) diff = getmonth(ta, nullptr) - getmonth(tb, nullptr);
             else if (key->random) diff = compare_random(ta, tlena, tb, tlenb);
             else if (key->version) diff = filenvercmp(ta, tlena, tb, tlenb);
             else {
