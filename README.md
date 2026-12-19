@@ -1,5 +1,14 @@
 # parsort
 
+## Quick start
+
+```sh
+make            # build (CMake, Release) -> ./parsort
+make test       # full differential test vs. GNU sort (C, C.UTF-8 + installed da_DK/en_US UTF-8)
+make test-quick # faster subset
+make bench      # benchmark -> bench-results.csv
+```
+
 `parsort` skal blive et sorteringsværktøj, der giver samme output som GNU `sort`, byte for byte,
 men som skalerer med antallet af CPU'er uden en seriel slut-merge. Hele planen står i
 [docs/plan-parsort.md](docs/plan-parsort.md).
