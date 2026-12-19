@@ -278,7 +278,7 @@ if [ "$FAIL" -ne 0 ]; then
     {
         echo "parsort: $P"; "$P" --version 2>&1 | head -1
         echo "git: $(cd "$HERE/.." && git log -1 --format='%H %cd' 2>/dev/null)"
-        (cd "$HERE/.." && git status --short 2>/dev/null)
+        (cd "$HERE/.." && git status --short 2>/dev/null); echo "VERSION: $(head -1 "$HERE/../VERSION" 2>/dev/null)"
         echo "reference: $SORT"; "$SORT" --version | head -1
         echo "mode: $MODE  LOCALES=$LOCALES  LOCPATH=${LOCPATH:-}  STEP_TIMEOUT=$STEP_TIMEOUT"
         uname -a; nproc; free -m 2>/dev/null; locale -a 2>/dev/null | head -50

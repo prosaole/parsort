@@ -208,37 +208,47 @@ void Output::save(const Line& l) {
     have_saved_ = true;
 }
 
-void Output::emit(const Line* lines, size_t n, int P) {
-    if (n == 0) return;
+namespace {
+struct LineAcc {
+    const Line* lines;
+    size_t len(size_t i) const { return lines[i].len; }
+    const char* text(size_t i) const { return lines[i].text; }
+    bool dup(size_t j) const { return compare(lines[j], lines[j - 1]) == 0; }
+    // copy line + delimiter to DST (CAP bytes); returns bytes, 0 if it does not fit
+    size_t copy(size_t i, char* dst, size_t cap, char eol) const {
+        size_t l = lines[i].len;
+        if (l + 1 > cap) return 0;
+        memcpy(dst, lines[i].text, l);
+        dst[l] = eol;
+        return l + 1;
+    }
+};
+// sorted C strings (zero-copy engine): no line array needed
+struct PtrAcc {
+    unsigned char* const* p;
+    size_t len(size_t i) const { return strlen((const char*)p[i]); }
+    const char* text(size_t i) const { return (const char*)p[i]; }
+    bool dup(size_t) const { return false; }
+    size_t copy(size_t i, char* dst, size_t cap, char eol) const {
+        size_t l = strlen((const char*)p[i]);
+        if (l + 1 > cap) return 0;
+        memcpy(dst, p[i], l);
+        dst[l] = eol;
+        return l + 1;
+    }
+};
+} // namespace
+
+template <typename Acc>
+void Output::emit_body(Acc& acc, size_t n, size_t start, int P) {
     const char eol = g_cfg.eolchar;
     const bool unique = g_cfg.unique;
-    if (g_debug && !outfile_) {   // GNU: debug annotations only on standard output
-        std::string o;
-        for (size_t i = 0; i < n; ++i) {
-            if (unique) {
-                if (dup_of_saved(lines[i])) continue;
-                save(lines[i]);
-            }
-            debug_line_output(o, lines[i]);
-            if (o.size() > (1u << 20)) { write_all(o.data(), o.size()); o.clear(); }
-        }
-        write_all(o.data(), o.size());
-        return;
-    }
-    size_t start = 0;
-    if (unique) {   // first line: compare with the last line of the previous emit
-        if (dup_of_saved(lines[0])) {
-            // skip all leading lines equal to the saved one
-            while (start < n && compare(lines[start], saved_) == 0) ++start;
-            if (start == n) return;
-        }
-    }
     // Pipelined output: P worker threads copy consecutive segments of ~8 MiB
     // of lines into output buffers (in parallel, buffers reused so they stay
     // page-faulted); the calling thread only write()s finished segments in
     // order.  Workers stay at most WINDOW segments ahead of the writer.
     size_t sample = std::min<size_t>(n - start, 1000), sbytes = 0;
-    for (size_t i = start; i < start + sample; ++i) sbytes += lines[i].len + 1;
+    for (size_t i = start; i < start + sample; ++i) sbytes += acc.len(i) + 1;
     const size_t SEG_BYTES = g_tiny_chunks ? 16 : (size_t(8) << 20);
     size_t K = std::max<size_t>(1, SEG_BYTES / std::max<size_t>(1, sbytes / std::max<size_t>(1, sample)));
     if (g_tiny_chunks) K = 3;
@@ -251,7 +261,9 @@ void Output::emit(const Line* lines, size_t n, int P) {
     std::condition_variable cv_w, cv_r;
     size_t written = 0;            // segments written so far
     size_t next = 0;               // next segment to assemble
-    std::vector<fvec<char>*> pool;
+    // buffers are reused across emit calls (external sort emits each bucket)
+    static std::vector<fvec<char>*> s_pool;
+    std::vector<fvec<char>*>& pool = s_pool;
     double t_asm = 0, t_wait_w = 0;
     auto worker = [&]() {
         double my_asm = 0, my_wait = 0;
@@ -268,18 +280,24 @@ void Output::emit(const Line* lines, size_t n, int P) {
             lk.unlock();
             t0 = now_wall();
             size_t lo = start + i * K, hi = std::min(n, lo + K);
-            size_t bytes = 0;
-            for (size_t j = lo; j < hi; ++j) bytes += lines[j].len + 1;
-            if (buf->size() < bytes) buf->resize(bytes);
+            // one pass per line: copy and measure at the same time
+            {
+                size_t want = std::min<size_t>(SEG_BYTES, (sbytes / std::max<size_t>(1, sample) + 1) * (hi - lo)) + (1u << 16);
+                if (buf->size() < want) buf->resize(want);
+            }
             char* o = buf->data();
             for (size_t j = lo; j < hi; ++j) {
                 // -u keeps the first line of each run of equal lines.  The
                 // previous line is equal to the last kept one, so comparing
                 // with the predecessor is equivalent to GNU's saved_line.
-                if (unique && j > start && compare(lines[j], lines[j - 1]) == 0) continue;
-                memcpy(o, lines[j].text, lines[j].len);
-                o += lines[j].len;
-                *o++ = eol;
+                if (unique && j > start && acc.dup(j)) continue;
+                size_t w;
+                while ((w = acc.copy(j, o, buf->data() + buf->size() - o, eol)) == 0) {
+                    size_t used = (size_t)(o - buf->data());
+                    buf->resize(buf->size() * 2);
+                    o = buf->data() + used;
+                }
+                o += w;
             }
             my_asm += now_wall() - t0;
             lk.lock();
@@ -308,7 +326,7 @@ void Output::emit(const Line* lines, size_t n, int P) {
 #pragma omp parallel for num_threads(P) schedule(static)
             for (size_t i = 0; i < nseg; ++i) {
                 size_t lo = start + i * K, hi = std::min(n, lo + K), b = 0;
-                for (size_t j = lo; j < hi; ++j) b += lines[j].len + 1;
+                for (size_t j = lo; j < hi; ++j) b += acc.len(j) + 1;
                 sb[i + 1] = b;
             }
             for (size_t i = 0; i < nseg; ++i) sb[i + 1] += sb[i];
@@ -328,8 +346,8 @@ void Output::emit(const Line* lines, size_t n, int P) {
                     if (buf.size() < bytes) buf.resize(bytes);
                     char* o = buf.data();
                     for (size_t j = lo; j < hi; ++j) {
-                        memcpy(o, lines[j].text, lines[j].len);
-                        o += lines[j].len;
+                        memcpy(o, acc.text(j), acc.len(j));
+                        o += acc.len(j);
                         *o++ = eol;
                     }
                     size_t done = 0;
@@ -346,7 +364,6 @@ void Output::emit(const Line* lines, size_t n, int P) {
             lseek(fd_, base_off + (off_t)sb[nseg], SEEK_SET);
             phase_add("parallel pwrite (assemble + pwrite per thread)", now_wall() - p0, now_cpu() - pc0, 0);
             phase_threads("parallel pwrite (assemble + pwrite per thread)", tt);
-            if (unique) save(lines[n - 1]);
             return;
         }
     }
@@ -379,6 +396,34 @@ void Output::emit(const Line* lines, size_t n, int P) {
     phase_add("writer: wait for segments", t_wait, -1, 0);
     phase_add("workers: assemble (sum)", t_asm, -1, 0);
     phase_add("workers: wait for window (sum)", t_wait_w, -1, 0);
+}
+
+void Output::emit(const Line* lines, size_t n, int P) {
+    if (n == 0) return;
+    const bool unique = g_cfg.unique;
+    if (g_debug && !outfile_) {   // GNU: debug annotations only on standard output
+        std::string o;
+        for (size_t i = 0; i < n; ++i) {
+            if (unique) {
+                if (dup_of_saved(lines[i])) continue;
+                save(lines[i]);
+            }
+            debug_line_output(o, lines[i]);
+            if (o.size() > (1u << 20)) { write_all(o.data(), o.size()); o.clear(); }
+        }
+        write_all(o.data(), o.size());
+        return;
+    }
+    size_t start = 0;
+    if (unique) {   // first line: compare with the last line of the previous emit
+        if (dup_of_saved(lines[0])) {
+            // skip all leading lines equal to the saved one
+            while (start < n && compare(lines[start], saved_) == 0) ++start;
+            if (start == n) return;
+        }
+    }
+    LineAcc acc{lines};
+    emit_body(acc, n, start, P);
     if (unique) save(lines[n - 1]);
 }
 
@@ -396,4 +441,12 @@ void write_output(const LineVec& lines, const char* outfile, int P) {
     out.close_output();
 }
 
+} // namespace parsort
+
+namespace parsort {
+void Output::emit_cstrings(unsigned char* const* ptrs, size_t n, int P) {
+    if (n == 0) return;
+    PtrAcc acc{ptrs};
+    emit_body(acc, n, 0, P);
+}
 } // namespace parsort

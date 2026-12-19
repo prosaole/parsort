@@ -14,6 +14,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
+#include <future>
+#include <thread>
 #include <memory>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -261,15 +263,6 @@ static void merge_multilevel(std::vector<MergeInput> inputs, Output* out, size_t
     merge_now(inputs, sink);
 }
 
-static std::vector<int> open_inputs(const std::vector<std::string>& files) {
-    std::vector<int> fds;
-    for (const std::string& f : files) {
-        int fd = (f == "-") ? STDIN_FILENO : open(f.c_str(), O_RDONLY);
-        if (fd < 0) die("cannot read: %s: %s", f.c_str(), strerror(errno));
-        fds.push_back(fd);
-    }
-    return fds;
-}
 
 // ---------------------------------------------------------------------------
 // external sort with buckets
@@ -365,36 +358,94 @@ private:
     size_t n_in_piece_ = 0;
 };
 
+// Write one sorted chunk into the buckets: the chunk is sorted, so every
+// bucket's piece is a contiguous range; different buckets are written by
+// different threads at the same time (each with its own compressor process),
+// at most W at once (fd/process budget).
+static void write_chunk_parallel(const LineVec& L, const std::vector<Splitter>& spl,
+                                 std::vector<Bucket>& buckets, int W) {
+    const size_t n = L.size(), S = spl.size();
+    std::vector<size_t> bound(2 * S + 2, n);   // bucket k = [bound[k], bound[k+1])
+    bound[0] = 0;
+    for (size_t j = 0; j < S; ++j) {
+        const Line& sp = spl[j].line;
+        auto lt = [&](const Line& a) { return compare(a, sp) < 0; };
+        auto le = [&](const Line& a) { return compare(a, sp) <= 0; };
+        bound[2 * j + 1] = (size_t)(std::partition_point(L.begin(), L.end(), lt) - L.begin());
+        bound[2 * j + 2] = (size_t)(std::partition_point(L.begin(), L.end(), le) - L.begin());
+    }
+    bound[2 * S + 1] = n;
+    std::vector<size_t> ks;
+    for (size_t k = 0; k < 2 * S + 1; ++k)
+        if (bound[k] < bound[k + 1]) ks.push_back(k);
+    for (size_t k : ks)                     // create stores on this thread (mkstemp window)
+        if (!buckets[k].store) buckets[k].store = std::make_unique<TmpStore>();
+    W = std::max(1, std::min<int>(W, (int)ks.size()));
+#pragma omp parallel for num_threads(W) schedule(dynamic, 1)
+    for (size_t x = 0; x < ks.size(); ++x) {
+        size_t k = ks[x];
+        Bucket& bk = buckets[k];
+        bk.store->begin_piece();
+        size_t c = 0;
+        for (size_t i = bound[k]; i < bound[k + 1]; ++i, ++c) {
+            bk.store->write_line(L[i].text, L[i].len);
+            if ((c & 63) == 0 && bk.sample.size() < 4096) bk.sample.emplace_back(L[i].text, L[i].len);
+        }
+        Piece p = bk.store->end_piece();
+        bk.bytes += p.bytes;
+        bk.pieces.push_back(p);
+    }
+}
+
 static size_t max_splitters() {
     // stores: 2 fds each (+1 pipe while a piece is compressed); keep re-split
     // levels inside the budget (parent store + children)
     size_t nb = fd_budget() / 3;
     size_t s = nb > 3 ? (nb - 3) / 2 : 1;
-    s = std::min<size_t>(s, g_tiny_chunks ? 4 : 15);
+    s = std::min<size_t>(s, g_tiny_chunks ? 4 : 255);
     if (const char* e = getenv("PARSORT_BUCKETS")) s = std::max(0, atoi(e) - 1);
     return std::max<size_t>(1, s);
 }
 
-// Output bucket B (recursively re-splitting it if it does not fit in memory).
-static void process_bucket(Bucket& B, size_t chunk, Output& out, int P, int depth) {
-    if (B.pieces.empty()) return;
-    B.store->finish_writing();
-    if (B.bytes <= chunk || (B.pieces.size() == 1 && B.bytes <= 2 * chunk)) {
-        auto buf = std::make_unique<CharBuf>();
-        buf->resize(B.bytes + 1);
-        size_t got = 0;
-        for (auto& p : B.pieces) {
-            B.store->begin_read(p);
-            for (;;) {
-                if (got == buf->size()) buf->resize(buf->size() + (1 << 16));
-                ssize_t r = B.store->read(buf->data() + got, buf->size() - got);
-                if (r <= 0) break;
-                got += (size_t)r;
-            }
-            B.store->end_read();
+static int io_threads(int P) {
+    // concurrent piece writers/readers: each needs a store (2 fds) and maybe a
+    // (de)compressor with a pipe
+    size_t w = std::max<size_t>(1, fd_budget() / 8);
+    return (int)std::max<size_t>(1, std::min<size_t>(w, (size_t)P));
+}
+
+// Read all pieces of bucket B (sequentially, in order) into one buffer.
+static std::unique_ptr<CharBuf> load_bucket(Bucket& B) {
+    auto buf = std::make_unique<CharBuf>();
+    buf->resize(B.bytes + 1);
+    size_t got = 0;
+    for (auto& p : B.pieces) {
+        B.store->begin_read(p);
+        for (;;) {
+            if (got == buf->size()) buf->resize(buf->size() + (1 << 16));
+            ssize_t r = B.store->read(buf->data() + got, buf->size() - got);
+            if (r <= 0) break;
+            got += (size_t)r;
         }
-        buf->resize(got);
-        B.store.reset();
+        B.store->end_read();
+    }
+    buf->resize(got);
+    B.store.reset();
+    return buf;
+}
+
+static bool fits(const Bucket& B, size_t chunk) {
+    return B.bytes <= chunk || (B.pieces.size() == 1 && B.bytes <= 2 * chunk);
+}
+
+// Output bucket B (recursively re-splitting it if it does not fit in memory).
+// PRELOADED: its data, if already loaded by a prefetch.
+static void process_bucket(Bucket& B, size_t chunk, Output& out, int P, int depth,
+                           std::unique_ptr<CharBuf> preloaded = nullptr) {
+    if (B.pieces.empty()) return;
+    if (B.store) B.store->finish_writing();
+    if (preloaded || fits(B, chunk)) {
+        auto buf = preloaded ? std::move(preloaded) : load_bucket(B);
         InputData in;
         bool nul = false;
         split_lines(*buf, in.lines, P, nul);
@@ -470,9 +521,16 @@ void sort_files(const Options& opt, int P) {
             else read_inputs_pipelined(opt.files, in, P);
         }
         double t1 = now_wall();
+        in.allow_cstr_result = true;
         const char* engine = sort_lines(in, P);
         double t2 = now_wall();
-        write_output(in.lines, opt.outfile, P);
+        if (in.sorted_cstr) {
+            PhaseScope ph("output");
+            Output out(opt.outfile);
+            out.emit_cstrings(in.sorted_cstr->data(), in.sorted_cstr->size(), P);
+            out.close_output();
+        } else
+            write_output(in.lines, opt.outfile, P);
         double t3 = now_wall();
         if (verbose) fprintf(stderr, "parsort: in-memory engine=%s threads=%d lines=%zu read=%.3fs sort=%.3fs write=%.3fs\n",
                              engine, P, in.lines.size(), t1 - t0, t2 - t1, t3 - t2);
@@ -488,10 +546,21 @@ void sort_files(const Options& opt, int P) {
     size_t runs = 0;
     bool single = false;
     InputData first;
-    std::unique_ptr<BucketWriter> bw;
+    // writing chunk k to the buckets overlaps reading + sorting chunk k+1
+    std::thread writer;
+    std::unique_ptr<InputData> writing;
+    const int W = io_threads(P);
+    double t_wwait = 0, t_wwork = 0;
+    auto wait_writer = [&]() {
+        double t0 = now_wall();
+        if (writer.joinable()) writer.join();
+        t_wwait += now_wall() - t0;
+        writing.reset();
+    };
 
     for (;;) {
-        InputData in;
+        auto inp = std::make_unique<InputData>();
+        InputData& in = *inp;
         if (!cr.read_chunk(in, P, chunk)) break;
         sort_lines(in, P);
         if (runs == 0 && cr.at_end()) {       // everything fit into one chunk
@@ -507,15 +576,27 @@ void sort_files(const Options& opt, int P) {
                 const Line& c = in.lines[i * n / want];
                 sample.emplace_back(c.text, c.len);
             }
-            make_splitters(sample, std::min(max_splitters(), std::max<size_t>(1, n / 8)), spl);
+            // enough buckets that each fits in memory (~chunk/3 each) when the
+            // input size is known; otherwise as many as the fd budget allows
+            size_t want_spl = all_regular ? std::max<size_t>(15, 3 * total / std::max<size_t>(1, chunk) + 1)
+                                          : SIZE_MAX;
+            make_splitters(sample, std::min({max_splitters(), want_spl, std::max<size_t>(1, n / 8)}), spl);
             buckets.resize(2 * spl.size() + 1);
             for (size_t i = 0; i < buckets.size(); ++i) buckets[i].equal = (i % 2 == 1);
-            bw = std::make_unique<BucketWriter>(buckets, spl);
         }
-        for (const Line& l : in.lines) bw->put(l);
-        bw->close_piece();
+        wait_writer();
+        writing = std::move(inp);
+        InputData* wp = writing.get();
+        writer = std::thread([&, wp]() {
+            double t0 = now_wall();
+            write_chunk_parallel(wp->lines, spl, buckets, W);
+            t_wwork += now_wall() - t0;
+        });
         ++runs;
     }
+    wait_writer();
+    phase_add("bucket writers: busy (overlaps read+sort)", t_wwork, -1, 0);
+    phase_add("main: waited for bucket writers", t_wwait, -1, 0);
     for (auto& B : buckets)
         if (B.store) B.store->finish_writing();   // keep only the read descriptor
 
@@ -530,7 +611,36 @@ void sort_files(const Options& opt, int P) {
     // phase 2: buckets in order
     PhaseScope ph_p2("external phase 2 (buckets -> output)");
     Output out(opt.outfile);
-    for (auto& B : buckets) process_bucket(B, chunk, out, P, 0);
+    // the next in-memory bucket is loaded (read + decompress) while the
+    // current one is sorted and written
+    std::future<std::unique_ptr<CharBuf>> next;
+    size_t next_idx = SIZE_MAX;
+    auto start_prefetch = [&](size_t from) {
+        for (size_t k = from; k < buckets.size(); ++k) {
+            Bucket& B = buckets[k];
+            if (B.pieces.empty()) continue;
+            if (!fits(B, chunk)) return;          // re-split bucket: no prefetch past it
+            if (B.store) B.store->finish_writing();
+            next_idx = k;
+            next = std::async(std::launch::async, [&B]() { return load_bucket(B); });
+            return;
+        }
+    };
+    start_prefetch(0);
+    for (size_t b = 0; b < buckets.size(); ++b) {
+        std::unique_ptr<CharBuf> pre;
+        if (b == next_idx) {
+            pre = next.get();
+            next_idx = SIZE_MAX;
+            start_prefetch(b + 1);
+        } else if (next_idx == SIZE_MAX && !buckets[b].pieces.empty() && !fits(buckets[b], chunk)) {
+            process_bucket(buckets[b], chunk, out, P, 0);   // re-split (sequential)
+            start_prefetch(b + 1);
+            continue;
+        }
+        if (pre) process_bucket(buckets[b], chunk, out, P, 0, std::move(pre));
+        else if (!buckets[b].pieces.empty() && b != next_idx) process_bucket(buckets[b], chunk, out, P, 0);
+    }
     out.close_output();
 }
 

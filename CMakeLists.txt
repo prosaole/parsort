@@ -4,7 +4,18 @@ execute_process(COMMAND git describe --always --dirty --abbrev=10
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} OUTPUT_VARIABLE PARSORT_GIT
   OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT PARSORT_GIT)
-  set(PARSORT_GIT unknown)
+  # no git (e.g. a GitHub tarball): VERSION is filled in by 'git archive'
+  # (export-subst in .gitattributes)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/VERSION)
+    file(STRINGS ${CMAKE_SOURCE_DIR}/VERSION PARSORT_GIT LIMIT_COUNT 1)
+  endif()
+  if(NOT PARSORT_GIT OR PARSORT_GIT MATCHES "Format:")
+    set(PARSORT_GIT unknown)
+  else()
+    string(SUBSTRING "${PARSORT_GIT}" 0 10 _h)
+    string(REGEX REPLACE "^[0-9a-f]+ " "" _d "${PARSORT_GIT}")
+    set(PARSORT_GIT "${_h} (tarball, ${_d})")
+  endif()
 endif()
 add_compile_definitions(PARSORT_GIT="${PARSORT_GIT}")
 

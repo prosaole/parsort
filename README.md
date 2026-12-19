@@ -7,6 +7,7 @@ make            # build (CMake, Release) -> ./parsort
 make test       # full differential test vs. GNU sort (C, C.UTF-8 + installed da_DK/en_US UTF-8)
 make test-quick # faster subset
 make upload     # make debug-info + push the tarball to branch debug-uploads
+make bench-ext  # external path (-S 64M; also --compress-program zstd/gzip if installed) -> bench-results-ext.csv, -zstd.csv, -gzip.csv
 make bench      # benchmark (default 50 MB; BENCH_MB=2000 starts at 16 threads, MIN_THREADS=, MEM=64M forces -S) -> bench-results.csv; data generated in parallel (GNU Parallel if installed)
 ```
 
@@ -25,6 +26,18 @@ men som skalerer med antallet af CPU'er uden en seriel slut-merge. Hele planen s
 | M3: ekstern sortering for data større end `-S` (standard-`-S` som GNU: tilgængelig RAM eller 1/8 af RAM, højst 3/4 af RAM og rlimit/2). Input læses i bidder; hver bid sorteres og deles ved splittere i bucket-stykker, der skrives sekventielt til `$TMPDIR` eller flere `-T`-mapper. Bucket for bucket læses stykkerne sekventielt, sorteres stabilt (eller merges i flere niveauer, hvis bucket'en er for stor) og skrives i rækkefølge. Der seekes ikke i tmp-filer, og `-o` kan være lig input | **færdig, grøn** |
 | M4: `--compress-program` (én proces pr. åben tmp-fil, `PROG -d` ved læsning; afbrydes med SIGPIPE ved manglende program som GNU; exit 2 ved "terminated abnormally") | **færdig, grøn** |
 | M5: ægte `-m` (k-vejs merge, flere niveauer med `--batch-size`, kopierer input først hvis output er et af inputtene), streaming `-c`/`-C`, `--debug` (stdout byte-identisk), `-R` byte-identisk med GNU ved `--random-source` (MD5 som GNU), oprydning af tmp-filer og kompressorprocesser ved exit og signaler, lav `ulimit -n` | **færdig, grøn** |
+
+Ekstern sti (data > `-S`): bucket-antallet beregnes ud fra inputstørrelsen, så hver bucket normalt
+kan være i RAM (ingen ekstra re-split-runde). Mens bid k+1 læses og sorteres, skriver en
+baggrundstråd bid k til buckets; bid k's bucket-intervaller findes ved binærsøgning og skrives af
+flere tråde samtidig (hver med sin egen kompressor, inden for fd-budgettet). I fase 2 læses
+(og dekomprimeres) næste bucket, mens den aktuelle sorteres og skrives. Tmp-I/O er stadig kun
+sekventiel, og filerne unlinkes med det samme.
+
+Uden git (GitHubs tarball, eller git < 2.29, som ikke kan klone repoets SHA-256-objekter) kan der
+stadig bygges og testes: versionen tages fra `VERSION`, som `git archive` udfylder med commit-hash.
+`make upload` kræver en `git clone` med git ≥ 2.29; ellers uploades filen fra `make debug-info` i
+hånden.
 
 ### Fasetræ (`PARSORT_VERBOSE=1` eller `2`)
 

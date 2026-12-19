@@ -10,7 +10,7 @@ TESTMODE ?= full
 BENCH_MB ?= 50
 MEM      ?=
 
-.PHONY: bench-fast test-scaling upload debug-info all test test-quick test-locales locales bench clean
+.PHONY: bench-ext bench-fast test-scaling upload debug-info all test test-quick test-locales locales bench clean
 
 # Locales compiled privately with localedef (no root needed), used via LOCPATH.
 LOCDIR   := $(CURDIR)/$(BUILD)/locale
@@ -46,6 +46,13 @@ debug-info: all
 
 bench-fast: all
 	BENCH_CONCURRENT=1 MEM=$(MEM) bench/bench.sh $(PARSORT) $(BENCH_MB)
+
+# external sort path (data > -S): uncompressed and with zstd/gzip if installed
+bench-ext: all
+	BENCH_CONCURRENT=1 OUT=bench-results-ext.csv MEM=$(or $(MEM),64M) KINDS="random20 urls" LOCALES=C bench/bench.sh $(PARSORT) $(BENCH_MB)
+	for c in zstd gzip; do command -v $$c >/dev/null || continue; \
+	  BENCH_CONCURRENT=1 BENCH_COMPRESS=$$c OUT=bench-results-$$c.csv PHASES=bench-results-$$c-phases.txt \
+	  MEM=$(or $(MEM),64M) KINDS="random20 urls" LOCALES=C bench/bench.sh $(PARSORT) $(BENCH_MB) || exit 1; done
 
 bench: all
 	MEM=$(MEM) bench/bench.sh $(PARSORT) $(BENCH_MB)

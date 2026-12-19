@@ -16,6 +16,8 @@ run() { # run TITLE CMD... -> appended to system.txt
 }
 run "git HEAD" git rev-parse HEAD
 run "git status" git status --short
+run "VERSION file" cat VERSION
+run "git version" git --version
 run "sort --version" sort --version
 run "type sort" bash -c 'type -a sort; command -v gnusort gsort'
 run "parsort --version" "$P" --version

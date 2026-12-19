@@ -25,7 +25,6 @@ template <typename T, typename Cmp3, typename RunSort>
 void parallel_sort_runs_merge(T* a, size_t n, Cmp3 cmp, RunSort runsort, int P,
                               bool presorted_runs = false) {
     // presorted_runs: the caller already sorted the P runs [n*k/P, n*(k+1)/P).
-    auto less = [&](const T& x, const T& y) { return cmp(x, y) < 0; };
     const size_t MIN_PER_THREAD = g_tiny_chunks ? 1 : (1u << 13);
     if (P > 1 && !presorted_runs && n / MIN_PER_THREAD < (size_t)P) P = (int)std::max<size_t>(1, n / MIN_PER_THREAD);
     if (P <= 1) {

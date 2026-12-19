@@ -17,7 +17,7 @@ struct Rec {
     double w0, c0, wall = -1, cpu = 0;
     long f0, minflt = 0;
     bool leaf = true;
-    std::string threads;   // VERBOSE=2 per-thread summary
+    std::string threads{};   // VERBOSE=2 per-thread summary
 };
 static std::vector<Rec> recs;
 static std::vector<int> stack_;

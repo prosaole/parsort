@@ -10,6 +10,7 @@
 #include "extsort.hpp"
 #include "phase.hpp"
 #include "tmpfiles.hpp"
+#include <string>
 #include <omp.h>
 #include <thread>
 
@@ -40,7 +41,24 @@ static void init_locale_numbers() {
     g_cfg.thousands_sep = ts;
 }
 
+// Transparent huge pages for all large malloc()ed memory (pS5's internal
+// arrays, key arenas, ...): glibc only reads GLIBC_TUNABLES at start-up, so
+// re-execute ourselves once with glibc.malloc.hugetlb=1 added.  This cuts the
+// minor page faults (serialised in the kernel on big NUMA machines) ~6x.
+static void maybe_reexec_with_thp(char** argv) {
+    if (getenv("PARSORT_NO_THP") || getenv("PARSORT_REEXECED")) return;
+    const char* old = getenv("GLIBC_TUNABLES");
+    if (old && strstr(old, "glibc.malloc.hugetlb")) return;
+    std::string t = old && *old ? std::string(old) + ":glibc.malloc.hugetlb=1" : "glibc.malloc.hugetlb=1";
+    setenv("GLIBC_TUNABLES", t.c_str(), 1);
+    setenv("PARSORT_REEXECED", "1", 1);
+    execv("/proc/self/exe", argv);
+    // exec failed: just continue without
+}
+
 int main(int argc, char** argv) {
+    maybe_reexec_with_thp(argv);
+    unsetenv("PARSORT_REEXECED");   // children (compressors) do not need it
     // OpenMP worker threads must not spin while pS5's own thread pool runs.
     setenv("OMP_WAIT_POLICY", "passive", 0);
     phase_init();

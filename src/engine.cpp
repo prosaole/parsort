@@ -12,6 +12,7 @@
 #include "keyenc.hpp"
 #include "psort.hpp"
 #include "phase.hpp"
+#include "debug.hpp"
 
 #include <tlx/sort/strings.hpp>
 #include <tlx/sort/strings_parallel.hpp>
@@ -88,8 +89,18 @@ static bool sort_zero_copy(InputData& in, int P) {
         PhaseScope ph("string sort (pS5/tlx)");
         pss_sort(ptr.data(), n, P);
     }
-    PhaseScope ph2("rebuild line array");
     const bool rev = g_cfg.reverse;
+    if (in.allow_cstr_result && !g_cfg.unique && !g_debug) {
+        // output straight from the sorted pointers: no line array rebuild
+        if (rev) {
+            PhaseScope ph("reverse pointer array");
+#pragma omp parallel for num_threads(P) schedule(static)
+            for (size_t i = 0; i < n / 2; ++i) std::swap(ptr[i], ptr[n - 1 - i]);
+        }
+        in.sorted_cstr = ptrp;
+        return true;
+    }
+    PhaseScope ph2("rebuild line array");
 #pragma omp parallel for num_threads(P) schedule(static)
     for (size_t i = 0; i < n; ++i) {
         const char* t = (const char*)ptr[rev ? n - 1 - i : i];

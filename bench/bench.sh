@@ -4,7 +4,8 @@
 # Usage: bench/bench.sh PATH/TO/parsort [SIZE_MB] [THREADS...]
 #   SIZE_MB  size of each generated data set (default 500)
 #   THREADS  thread counts to test (default: 1 2 4 ... nproc)
-# Environment: MEM (e.g. 64M: pass -S MEM to both sorts), DATADIR (default ${TMPDIR:-/tmp}/parsort-bench), KINDS, LOCALES,
+# Environment: MEM (e.g. 64M: pass -S MEM to both sorts = external sort path),
+#              BENCH_COMPRESS (e.g. zstd or gzip: --compress-program for both, with MEM), DATADIR (default ${TMPDIR:-/tmp}/parsort-bench), KINDS, LOCALES,
 #              REPEAT (best of N, default 3), OUT (CSV file, default bench-results.csv),
 #              PHASES (phase-tree side file, default bench-results-phases.txt),
 #              BENCH_CONCURRENT=1: run the measurements of several thread counts at the
@@ -98,7 +99,11 @@ echo "machine: $MACHINE"
 #  cat_s               cat FILE > /dev/null (raw read from page cache, single thread)
 #  runs_s              parsort with PARSORT_PSS=runs (P sequential string sorts + parallel merge)
 #                      instead of the default pS5 - to decide which strategy to use
-GITV=$(cd "$HERE" && git log -1 --format='%h %cd' --date=format:%Y-%m-%dT%H:%M 2>/dev/null)$(cd "$HERE" && git diff --quiet 2>/dev/null || echo ' +dirty')
+if (cd "$HERE" && git rev-parse --git-dir >/dev/null 2>&1); then
+    GITV=$(cd "$HERE" && git log -1 --format='%h %cd' --date=format:%Y-%m-%dT%H:%M 2>/dev/null)$(cd "$HERE" && git diff --quiet 2>/dev/null || echo ' +dirty')
+else
+    GITV="$(head -1 "$HERE/../VERSION" 2>/dev/null | grep -v Format:) (no git)"
+fi
 echo "# machine: $MACHINE" > "$OUT"
 echo "# version: parsort git ${GITV:-unknown}; $("$P" --version 2>&1 | head -1); binary $(date -r "$P" +%Y-%m-%dT%H:%M); ref $("$SORT" --version | head -1); size ${SIZE_MB}MB; repeat $REPEAT; date $(date +%Y-%m-%dT%H:%M)" >> "$OUT"
 if [ "$CONC" = 1 ]; then
@@ -158,7 +163,7 @@ for kind in $KINDS; do
     cat "$f" > /dev/null   # warm page cache
     tcat=$(best_time cat "$f")
     for loc in $LOCALES; do
-        a="$(args_for "$kind")${MEM:+ -S $MEM}"
+        a="$(args_for "$kind")${MEM:+ -S $MEM}${BENCH_COMPRESS:+ --compress-program=$BENCH_COMPRESS}"
         # correctness check once per data set/locale (in the background in concurrent mode)
         check() {
             # shellcheck disable=SC2086
