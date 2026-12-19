@@ -14,8 +14,11 @@ SIZE_MB=${2:-500}
 shift 2 2>/dev/null || shift $#
 NPROC=$(nproc)
 if [ $# -gt 0 ]; then THREADS="$*"; else
-    THREADS=""; t=1; while [ $t -le "$NPROC" ]; do THREADS="$THREADS $t"; t=$((t*2)); done
-    [ $((t/2)) -ne "$NPROC" ] && THREADS="$THREADS $NPROC"
+    # MIN_THREADS: first thread count (default 1; 16 for SIZE_MB >= 1000 to keep big runs short)
+    if [ "$SIZE_MB" -ge 1000 ]; then MIN_THREADS=${MIN_THREADS:-16}; else MIN_THREADS=${MIN_THREADS:-1}; fi
+    [ "$MIN_THREADS" -gt "$NPROC" ] && MIN_THREADS=$NPROC
+    THREADS=""; t=$MIN_THREADS; while [ $t -le "$NPROC" ]; do THREADS="$THREADS $t"; t=$((t*2)); done
+    case " $THREADS " in *" $NPROC "*) ;; *) THREADS="$THREADS $NPROC";; esac
 fi
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 DATADIR=${DATADIR:-${TMPDIR:-/tmp}/parsort-bench}
@@ -37,6 +40,27 @@ if [ -z "${SORT:-}" ]; then
 fi
 [ -n "${SORT:-}" ] && is_gnu_sort "$SORT" || { echo "ERROR: no GNU coreutils sort found (set SORT=/path)"; exit 2; }
 echo "reference: $SORT ($("$SORT" --version | head -1))"
+
+# gen_data KIND SIZE_MB: generate in 16 MB chunks (seed = chunk number), in parallel
+# with GNU Parallel if installed, else with background jobs; output order is fixed.
+gen_data() {
+    local kind=$1 mb=$2 chunk=16 n i
+    n=$(( (mb + chunk - 1) / chunk ))
+    chunk_bytes() { local r=$(( mb - ($1 - 1) * chunk )); [ $r -gt $chunk ] && r=$chunk; echo $((r * 1024 * 1024)); }
+    if command -v parallel >/dev/null 2>&1 && parallel --version 2>/dev/null | grep -q 'GNU parallel'; then
+        for i in $(seq 1 "$n"); do echo "$i $(chunk_bytes "$i")"; done |
+            parallel -k -j"$NPROC" --colsep ' ' python3 -I "$HERE/test/gen.py" --kind "$kind" \
+            --bytes {2} --seed {1}
+    else
+        local d; d=$(mktemp -d "$DATADIR/gen.XXXXXX")
+        for i in $(seq 1 "$n"); do
+            python3 -I "$HERE/test/gen.py" --kind "$kind" --bytes "$(chunk_bytes "$i")" --seed "$i" > "$d/$i" &
+            [ $((i % NPROC)) -eq 0 ] && wait
+        done; wait
+        for i in $(seq 1 "$n"); do cat "$d/$i"; done
+        rm -rf "$d"
+    fi
+}
 
 now() { date +%s.%N; }
 best_time() {   # best_time CMD... ; prints best wall time of REPEAT runs
@@ -66,10 +90,10 @@ echo "# machine: $MACHINE" > "$OUT"
 echo "# version: parsort git ${GITV:-unknown}; $("$P" --version 2>&1 | head -1); binary $(date -r "$P" +%Y-%m-%dT%H:%M); ref $("$SORT" --version | head -1); size ${SIZE_MB}MB; repeat $REPEAT; date $(date +%Y-%m-%dT%H:%M)" >> "$OUT"
 echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling,engine,read_s,sort_s,write_s,io_only_s,cat_s,runs_s" >> "$OUT"
 for kind in $KINDS; do
-    f="$DATADIR/$kind-${SIZE_MB}M.txt"
+    f="$DATADIR/$kind-${SIZE_MB}M-v2.txt"
     if [ ! -s "$f" ]; then
         echo "generating $f ..."
-        python3 -I "$HERE/test/gen.py" --kind "$kind" --bytes $((SIZE_MB * 1024 * 1024)) --seed 1 > "$f"
+        gen_data "$kind" "$SIZE_MB" > "$f.tmp" && mv "$f.tmp" "$f"
     fi
     cat "$f" > /dev/null   # warm page cache
     tcat=$(best_time cat "$f")

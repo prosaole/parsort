@@ -1,3 +1,4 @@
+#include <time.h>
 // extsort.cpp - external bucket sort, -m merge and streaming -c (see extsort.hpp).
 #include "extsort.hpp"
 #include "engine.hpp"
@@ -309,11 +310,17 @@ void sort_files(const Options& opt, int P) {
         total += (size_t)st.st_size;
     }
     if (all_regular && total <= chunk) {
+        auto now = [] { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; };
+        double t0 = now();
         InputData in;
         read_inputs(opt.files, in, P);
+        double t1 = now();
         const char* engine = sort_lines(in, P);
+        double t2 = now();
         write_output(in.lines, opt.outfile, P);
-        if (verbose) fprintf(stderr, "parsort: in-memory engine=%s lines=%zu\n", engine, in.lines.size());
+        double t3 = now();
+        if (verbose) fprintf(stderr, "parsort: in-memory engine=%s threads=%d lines=%zu read=%.3fs sort=%.3fs write=%.3fs\n",
+                             engine, P, in.lines.size(), t1 - t0, t2 - t1, t3 - t2);
         return;
     }
 
