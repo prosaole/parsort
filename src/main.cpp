@@ -8,6 +8,8 @@
 #include "io.hpp"
 #include "engine.hpp"
 #include "extsort.hpp"
+#include "phase.hpp"
+#include "tmpfiles.hpp"
 #include <omp.h>
 #include <thread>
 
@@ -41,6 +43,8 @@ static void init_locale_numbers() {
 int main(int argc, char** argv) {
     // OpenMP worker threads must not spin while pS5's own thread pool runs.
     setenv("OMP_WAIT_POLICY", "passive", 0);
+    phase_init();
+    PhaseScope ph_init("init (locale, options)");
     set_program_name(argv[0]);
     setlocale(LC_ALL, "");
     g_cfg.hard_LC_COLLATE = hard_locale(LC_COLLATE);
@@ -49,6 +53,7 @@ int main(int argc, char** argv) {
     inittables();
 
     Options opt = parse_options(argc, argv);   // exits on error
+    ph_init.end();
 
     int P = (int)opt.nthreads;
     if (P <= 0) {
@@ -67,5 +72,10 @@ int main(int argc, char** argv) {
     }
     if (opt.mergeonly) merge_files(opt, P);
     else sort_files(opt, P);
-    return 0;
+    // Exit without destructors/free(): releasing many GB of buffers would be a
+    // long serial teardown.  Output was written with write(2); nothing buffered.
+    fflush(stdout);
+    tmp_cleanup();
+    phase_report();
+    _exit(0);
 }

@@ -2,6 +2,7 @@
 #include "io.hpp"
 #include "options.hpp"
 #include "debug.hpp"
+#include "phase.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,28 +23,51 @@ static void read_fd_all(int fd, CharBuf& buf, const char* name, int P) {
         off_t start = lseek(fd, 0, SEEK_CUR);
         if (start < 0) start = 0;
         size_t total = (size_t)(st.st_size > start ? st.st_size - start : 0);
-        buf.resize(total + 1);     // +1: room for a supplied final delimiter
+        {
+            PhaseScope ph("alloc buffer");
+            buf.resize(total + 1);     // +1: room for a supplied final delimiter (no zeroing)
+        }
         bool fail = false;
         int err = 0;
+        // Each thread reads its own byte range: the pages are first touched
+        // (and so placed on the NUMA node) by the thread that reads them.
         size_t chunk = (total + (size_t)P - 1) / (size_t)P;
+        std::vector<double> tt(P, 0);
+        {
+            PhaseScope ph("pread (parallel)");
 #pragma omp parallel for num_threads(P) schedule(static, 1)
-        for (int t = 0; t < P; ++t) {
-            size_t lo = (size_t)t * chunk, hi = std::min(total, lo + chunk);
-            while (lo < hi) {
-                ssize_t n = pread(fd, buf.data() + lo, hi - lo, start + (off_t)lo);
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) {
-                    if (n < 0) { fail = true; err = errno; }
-                    break;
+            for (int t = 0; t < P; ++t) {
+                double t0 = now_wall();
+                size_t lo = std::min(total, (size_t)t * chunk), hi = std::min(total, lo + chunk);
+                while (lo < hi) {
+                    ssize_t n = pread(fd, buf.data() + lo, std::min<size_t>(hi - lo, size_t(1) << 30), start + (off_t)lo);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) {
+                        if (n < 0) { fail = true; err = errno; }
+                        break;
+                    }
+                    lo += (size_t)n;
                 }
-                lo += (size_t)n;
+                tt[t] = now_wall() - t0;
             }
         }
+        phase_threads("pread (parallel)", tt);
         if (fail) die("read failed: %s: %s", name, strerror(err));
         buf.resize(total);
-        // the file may have grown meanwhile: read any rest sequentially
-        lseek(fd, start + (off_t)total, SEEK_SET);
+        // the file may have grown meanwhile: append any rest (rare; usually 0 bytes)
+        if (lseek(fd, start + (off_t)total, SEEK_SET) >= 0) {
+            char tmp[1 << 16];
+            for (;;) {
+                ssize_t n = read(fd, tmp, sizeof tmp);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0) die("read failed: %s: %s", name, strerror(errno));
+                if (n == 0) break;
+                buf.insert(buf.end(), tmp, tmp + n);
+            }
+            return;
+        }
     }
+    PhaseScope ph("read (sequential: pipe/stdin)");
     size_t pos = buf.size();
     for (;;) {
         if (buf.capacity() - pos < (1u << 16)) buf.reserve(std::max(buf.capacity() * 2, pos + (1u << 20)));
@@ -59,10 +83,6 @@ static void read_fd_all(int fd, CharBuf& buf, const char* name, int P) {
     buf.resize(pos);
 }
 
-// Split BUF (which ends with EOL) into lines in parallel.  Pass 1 (read only)
-// finds each thread's first line start and counts lines; pass 2 writes the
-// Line descriptors at prefix-summed positions, replaces delimiters by NUL and
-// precomputes the first key position.
 void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
     const char eol = g_cfg.eolchar;
     char* base = buf.data();
@@ -70,8 +90,11 @@ void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
     if (n < (1u << 20) && !g_tiny_chunks) P = 1;
     std::vector<size_t> first(P + 1), count(P + 1, 0);
     const size_t chunk = (n + (size_t)P - 1) / (size_t)P;
+    std::vector<double> tt(P, 0);
+    PhaseScope ph1("split pass 1 (count)");
 #pragma omp parallel for num_threads(P) schedule(static, 1)
     for (int t = 0; t < P; ++t) {
+        double t0 = now_wall();
         size_t lo = std::min(n, (size_t)t * chunk), hi = std::min(n, lo + chunk);
         size_t s = lo;
         if (t > 0 && lo < n) {   // first line start >= lo
@@ -88,14 +111,22 @@ void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
             p = (size_t)(e - base) + 1;
         }
         count[t] = c;
+        tt[t] = now_wall() - t0;
     }
+    ph1.end();
+    phase_threads("split pass 1 (count)", tt);
     std::vector<size_t> off(P + 1, 0);
     for (int t = 0; t < P; ++t) off[t + 1] = off[t] + count[t];
     size_t old = lines.size();
-    lines.resize(old + off[P]);
+    {
+        PhaseScope ph("alloc line array");
+        lines.resize(old + off[P]);
+    }
     std::atomic<bool> nul_seen{false};
+    PhaseScope ph2("split pass 2 (lines, keys)");
 #pragma omp parallel for num_threads(P) schedule(static, 1)
     for (int t = 0; t < P; ++t) {
+        double t0 = now_wall();
         Line* out = lines.data() + old + off[t];
         size_t p = first[t];
         for (size_t c = 0; c < count[t]; ++c) {
@@ -107,7 +138,10 @@ void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
             out[c] = l;
             p = (size_t)(e - base) + 1;
         }
+        tt[t] = now_wall() - t0;
     }
+    ph2.end();
+    phase_threads("split pass 2 (lines, keys)", tt);
     if (nul_seen) has_nul = true;
 }
 
@@ -115,17 +149,20 @@ void read_inputs(const std::vector<std::string>& files, InputData& in, int P) {
     const char eol = g_cfg.eolchar;
     // GNU checks that every input is readable before doing anything else.
     std::vector<int> fds;
+    PhaseScope ph_open("open inputs");
     for (const std::string& f : files) {
         int fd = (f == "-") ? STDIN_FILENO : open(f.c_str(), O_RDONLY);
         if (fd < 0) die("cannot read: %s: %s", f.c_str(), strerror(errno));
         fds.push_back(fd);
     }
+    ph_open.end();
     for (size_t i = 0; i < files.size(); ++i) {
+        PhaseScope ph_file("input file");
         auto buf = std::make_unique<CharBuf>();
         read_fd_all(fds[i], *buf, files[i].c_str(), P);
         if (fds[i] != STDIN_FILENO) close(fds[i]);
         if (buf->empty()) continue;
-        if (buf->back() != eol) buf->push_back(eol);
+        if (buf->back() != eol) buf->push_back(eol);   // capacity has room (+1 above)
         split_lines(*buf, in.lines, P, in.has_nul);
         in.buffers.push_back(std::move(buf));
     }
@@ -195,7 +232,11 @@ void Output::emit(const Line* lines, size_t n, int P) {
     const size_t BLOCK = g_tiny_chunks ? 3 : (1u << 16);   // lines per block
     if (n < 4 * BLOCK && !g_tiny_chunks) P = 1;
     std::vector<std::vector<char>> blocks(P);
+    double aw = 0, ac = 0, ww = 0, wc = 0;
+    long af = 0;
     for (size_t base = start; base < n; base += BLOCK * (size_t)P) {
+        double w0 = now_wall(), c0 = now_cpu();
+        long f0 = now_minflt();
 #pragma omp parallel for num_threads(P) schedule(static, 1)
         for (int t = 0; t < P; ++t) {
             size_t lo = std::min(n, base + (size_t)t * BLOCK), hi = std::min(n, lo + BLOCK);
@@ -213,8 +254,13 @@ void Output::emit(const Line* lines, size_t n, int P) {
                 b.push_back(eol);
             }
         }
+        double w1 = now_wall(), c1 = now_cpu();
+        aw += w1 - w0; ac += c1 - c0; af += now_minflt() - f0;
         for (int t = 0; t < P; ++t) write_all(blocks[t].data(), blocks[t].size());
+        ww += now_wall() - w1; wc += now_cpu() - c1;
     }
+    phase_add("assemble blocks (parallel)", aw, ac, af);
+    phase_add("write() syscalls (serial)", ww, wc, 0);
     if (unique) save(lines[n - 1]);
 }
 
@@ -226,6 +272,7 @@ void Output::close_output() {
 }
 
 void write_output(const LineVec& lines, const char* outfile, int P) {
+    PhaseScope ph("output");
     Output out(outfile);
     out.emit(lines.data(), lines.size(), P);
     out.close_output();

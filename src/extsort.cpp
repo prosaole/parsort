@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "io.hpp"
 #include "tmpfiles.hpp"
+#include "phase.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -310,15 +311,18 @@ void sort_files(const Options& opt, int P) {
         total += (size_t)st.st_size;
     }
     if (all_regular && total <= chunk) {
-        auto now = [] { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; };
-        double t0 = now();
-        InputData in;
-        read_inputs(opt.files, in, P);
-        double t1 = now();
+        // in-memory; the data stays allocated until exit (no serial teardown)
+        InputData& in = *new InputData;
+        double t0 = now_wall();
+        {
+            PhaseScope ph("read");
+            read_inputs(opt.files, in, P);
+        }
+        double t1 = now_wall();
         const char* engine = sort_lines(in, P);
-        double t2 = now();
+        double t2 = now_wall();
         write_output(in.lines, opt.outfile, P);
-        double t3 = now();
+        double t3 = now_wall();
         if (verbose) fprintf(stderr, "parsort: in-memory engine=%s threads=%d lines=%zu read=%.3fs sort=%.3fs write=%.3fs\n",
                              engine, P, in.lines.size(), t1 - t0, t2 - t1, t3 - t2);
         return;
@@ -327,6 +331,7 @@ void sort_files(const Options& opt, int P) {
     std::vector<int> fds = open_inputs(opt.files);   // all readable, or exit 2
     tmp_init(opt.temp_dirs, opt.compress_program);
     ChunkReader cr(opt.files, fds);
+    PhaseScope ph_p1("external phase 1 (chunks -> bucket pieces)");
 
     std::vector<Splitter> spl;
     std::vector<std::vector<MergeInput>> buckets;    // bucket -> pieces in run order
@@ -398,7 +403,9 @@ void sort_files(const Options& opt, int P) {
     if (verbose)
         fprintf(stderr, "parsort: external runs=%zu buckets=%zu chunk=%zu\n", runs, buckets.size(), chunk);
 
+    ph_p1.end();
     // phase 2: buckets in order
+    PhaseScope ph_p2("external phase 2 (buckets -> output)");
     Output out(opt.outfile);
     for (size_t b = 0; b < buckets.size(); ++b) {
         auto& pieces = buckets[b];

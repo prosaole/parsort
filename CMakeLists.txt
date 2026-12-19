@@ -39,6 +39,7 @@ add_executable(parsort
   src/compare.cpp
   src/io.cpp
   src/md5.cpp
+  src/phase.cpp
   src/debug.cpp
   src/tmpfiles.cpp
   src/extsort.cpp
@@ -57,7 +58,7 @@ add_test(NAME differential-quick
 
 # unit test: normalized key encoding preserves GNU sort order
 add_executable(unit_keyenc test/unit_keyenc.cpp src/options.cpp src/compare.cpp
-               src/keyenc.cpp src/md5.cpp src/debug.cpp src/gnulib/strnumcmp.c)
+               src/keyenc.cpp src/md5.cpp src/debug.cpp src/phase.cpp src/gnulib/strnumcmp.c)
 target_include_directories(unit_keyenc PRIVATE src)
 add_test(NAME unit-keyenc-C COMMAND ${CMAKE_COMMAND} -E env LC_ALL=C $<TARGET_FILE:unit_keyenc> 3000)
 add_test(NAME unit-keyenc-C.UTF-8 COMMAND ${CMAKE_COMMAND} -E env LC_ALL=C.UTF-8 $<TARGET_FILE:unit_keyenc> 3000)

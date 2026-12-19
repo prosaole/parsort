@@ -26,6 +26,15 @@ men som skalerer med antallet af CPU'er uden en seriel slut-merge. Hele planen s
 | M4: `--compress-program` (én proces pr. åben tmp-fil, `PROG -d` ved læsning; afbrydes med SIGPIPE ved manglende program som GNU; exit 2 ved "terminated abnormally") | **færdig, grøn** |
 | M5: ægte `-m` (k-vejs merge, flere niveauer med `--batch-size`, kopierer input først hvis output er et af inputtene), streaming `-c`/`-C`, `--debug` (stdout byte-identisk), `-R` byte-identisk med GNU ved `--random-source` (MD5 som GNU), oprydning af tmp-filer og kompressorprocesser ved exit og signaler, lav `ulimit -n` | **færdig, grøn** |
 
+### Fasetræ (`PARSORT_VERBOSE=1` eller `2`)
+
+Ved exit udskriver parsort et træ over alle faser fra `main()` og frem. For hver fase vises
+wall-tid, CPU-tid, parallelitet (cpu/wall; ca. 1 betyder serielt) og minor page faults. Til sidst
+kommer `serial_wall`, som er summen af de inderste faser med parallelitet under 1,5, og
+`unaccounted` = total − summen af topfaserne. Med `=2` vises også tid pr. tråd (min, gennemsnit,
+max) for de parallelle løkker, så skæv lastfordeling kan ses. Store buffere frigives ikke ved exit
+(`_exit` efter sidste `write`), så der er ingen seriel oprydning.
+
 ### Motorer (vælges automatisk; `PARSORT_VERBOSE=1` viser valget og tid pr. fase)
 
 | Motor | Bruges når | Hvordan |
@@ -149,6 +158,17 @@ For hver kørsel skriver CSV'en (`bench-results.csv`) også:
   linjeopdeling og skrivning;
 - `cat_s`: rå læsning af filen;
 - `runs_s`: den alternative strategi (`PARSORT_PSS=runs`).
+
+`make bench-fast` (`BENCH_CONCURRENT=1`) kører målingerne for flere trådantal samtidig. Hvert
+job pinnes med `taskset` til sine egne kerner, som ligger samlet efter NUMA-node, og jobbene pakkes,
+så summen af tråde højst er nproc. Standardlisten er 4, 8, 16 og 32 samtidig (60 kerner på en
+64-kernes maskine), og derefter P=nproc alene. Korrekthedstjekket kører i baggrunden. CSV-headeren
+noterer, at kørslerne var samtidige; tiderne kan være pessimistiske, fordi jobbene deler
+hukommelsesbåndbredde og page cache. `BENCH_NPROC=8` kan simulere flere kerner til test.
+
+Bench skriver også `bench-results-phases.txt` med hele fasetræet (`PARSORT_VERBOSE=2`) for hver
+kørsel. Upload den sammen med CSV'en. Kolonnerne `serial_s`, `unaccounted_s`, `cpu_s` og
+`minflt` stammer fra fasetræet.
 
 Første linje i CSV'en er en kommentar med maskininfo, også hvor meget swap der er i brug.
 Med de tal kan man se, hvor stor en del af tiden der ikke sorteres (Amdahl).

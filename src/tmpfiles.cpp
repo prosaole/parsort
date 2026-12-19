@@ -61,8 +61,8 @@ void tmp_init(const std::vector<std::string>& dirs, const char* compress_program
     static bool installed = false;
     if (installed) return;
     installed = true;
-    // same set as GNU sort's term_sig (SIGPIPE excluded, see below)
-    const int sigs[] = {SIGALRM, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGIO, SIGPROF, SIGVTALRM, SIGXCPU, SIGXFSZ};
+    // GNU sort's term_sig set; SIGPIPE too: clean up, then die by the signal as before
+    const int sigs[] = {SIGALRM, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGIO, SIGPROF, SIGVTALRM, SIGXCPU, SIGXFSZ};
     for (int s : sigs) {
         struct sigaction act;
         sigaction(s, nullptr, &act);

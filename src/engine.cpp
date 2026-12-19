@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "keyenc.hpp"
 #include "psort.hpp"
+#include "phase.hpp"
 
 #include <tlx/sort/strings.hpp>
 #include <tlx/sort/strings_parallel.hpp>
@@ -67,8 +68,9 @@ static void pss_sort(unsigned char** strs, size_t n, int P) {
             [](SP*, SP*) {}, P, /*presorted_runs=*/true);
 #pragma omp parallel for num_threads(P) schedule(static)
         for (size_t i = 0; i < n; ++i) strs[i] = sp[i].p;
-        if (getenv("PARSORT_VERBOSE"))
-            fprintf(stderr, "parsort: runs=%.3f prefix=%.3f merge=%.3f\n", T1 - T0, T2 - T1, omp_get_wtime() - T2);
+        phase_add("runs (parallel)", T1 - T0, 0, 0);
+        phase_add("prefix keys", T2 - T1, 0, 0);
+        phase_add("merge", omp_get_wtime() - T2, 0, 0);
     }
 }
 
@@ -76,29 +78,32 @@ static bool sort_zero_copy(InputData& in, int P) {
     LineVec& L = in.lines;
     const size_t n = L.size();
     if (in.has_nul) return false;
-    double T0 = omp_get_wtime();
-    fvec<unsigned char*> ptr(n);
+    PhaseScope ph0("pointer array");
+    fvec<unsigned char*>* ptrp = new fvec<unsigned char*>(n);   // freed at exit (no teardown)
+    fvec<unsigned char*>& ptr = *ptrp;
 #pragma omp parallel for num_threads(P) schedule(static)
     for (size_t i = 0; i < n; ++i) ptr[i] = (unsigned char*)L[i].text;
-    double T1 = omp_get_wtime();
-    pss_sort(ptr.data(), n, P);
-    double T2 = omp_get_wtime();
+    ph0.end();
+    {
+        PhaseScope ph("string sort (pS5/tlx)");
+        pss_sort(ptr.data(), n, P);
+    }
+    PhaseScope ph2("rebuild line array");
     const bool rev = g_cfg.reverse;
 #pragma omp parallel for num_threads(P) schedule(static)
     for (size_t i = 0; i < n; ++i) {
         const char* t = (const char*)ptr[rev ? n - 1 - i : i];
         L[i] = Line{t, strlen(t), nullptr, nullptr};
     }
-    if (getenv("PARSORT_VERBOSE"))
-        fprintf(stderr, "parsort: zero-copy prep=%.3f strsort=%.3f rebuild=%.3f\n", T1 - T0, T2 - T1, omp_get_wtime() - T2);
     return true;
 }
 
 static bool sort_keys(InputData& in, int P) {
     LineVec& L = in.lines;
     const size_t n = L.size();
-    double E0 = omp_get_wtime();
-    std::vector<std::string> arena(P);
+    PhaseScope ph_enc("encode keys");
+    // key arenas live until exit (freeing many GB serially is slow)
+    std::vector<std::string>& arena = *new std::vector<std::string>(P);
     std::vector<std::vector<size_t>> offs(P);
     std::vector<size_t> lo(P + 1);
     for (int t = 0; t <= P; ++t) lo[t] = n * (size_t)t / (size_t)P;
@@ -121,17 +126,24 @@ static bool sort_keys(InputData& in, int P) {
         arena[t] = std::move(a);
         offs[t] = std::move(o);
     }
+    ph_enc.end();
     if (fail) return false;
-    double E1 = omp_get_wtime();
-    fvec<unsigned char*> ptr(n);
+    PhaseScope ph_ptr("pointer array");
+    fvec<unsigned char*>& ptr = *new fvec<unsigned char*>(n);
 #pragma omp parallel for num_threads(P) schedule(static, 1)
     for (int t = 0; t < P; ++t)
         for (size_t i = lo[t]; i < lo[t + 1]; ++i)
             ptr[i] = (unsigned char*)arena[t].data() + offs[t][i - lo[t]];
     offs.clear(); offs.shrink_to_fit();
-    pss_sort(ptr.data(), n, P);
-    LineVec sorted(n);
-    fvec<uint64_t> order(n);
+    ph_ptr.end();
+    {
+        PhaseScope ph("string sort (pS5/tlx)");
+        pss_sort(ptr.data(), n, P);
+    }
+    PhaseScope ph_map("map back to lines");
+    LineVec* sortedp = new LineVec(n);
+    LineVec& sorted = *sortedp;
+    fvec<uint64_t>& order = *new fvec<uint64_t>(n);
 #pragma omp parallel for num_threads(P) schedule(static)
     for (size_t i = 0; i < n; ++i) {
         uint64_t idx;
@@ -139,7 +151,9 @@ static bool sort_keys(InputData& in, int P) {
         order[i] = idx;
         sorted[i] = L[idx];
     }
+    ph_map.end();
     if (g_cfg.hard_LC_COLLATE) {
+        PhaseScope ph("verify with strcoll");
         // glibc's strxfrm() and strcoll() disagree for some strings (e.g. with
         // IGNOREd punctuation such as "12,-nan" vs "12nan").  GNU sort uses
         // strcoll(), so verify the result with the real comparator (parallel,
@@ -157,13 +171,12 @@ static bool sort_keys(InputData& in, int P) {
             return false;
         }
     }
-    L.swap(sorted);
-    if (getenv("PARSORT_VERBOSE"))
-        fprintf(stderr, "parsort: encode=%.3f sort+map=%.3f\n", E1 - E0, omp_get_wtime() - E1);
+    L.swap(sorted);   // the old array stays allocated until exit (no teardown)
     return true;
 }
 
 const char* sort_lines(InputData& in, int P) {
+    PhaseScope ph_sort("sort");
     const char* forced = getenv("PARSORT_ENGINE");   // test/benchmark hook
     std::string f = forced ? forced : "";
     if (f == "none") return "none";   // benchmark hook: read + write only (I/O baseline)

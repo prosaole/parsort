@@ -5,15 +5,26 @@
 #   SIZE_MB  size of each generated data set (default 500)
 #   THREADS  thread counts to test (default: 1 2 4 ... nproc)
 # Environment: MEM (e.g. 64M: pass -S MEM to both sorts), DATADIR (default ${TMPDIR:-/tmp}/parsort-bench), KINDS, LOCALES,
-#              REPEAT (best of N, default 3), OUT (CSV file, default bench-results.csv)
+#              REPEAT (best of N, default 3), OUT (CSV file, default bench-results.csv),
+#              PHASES (phase-tree side file, default bench-results-phases.txt),
+#              BENCH_CONCURRENT=1: run the measurements of several thread counts at the
+#                same time, each pinned (taskset) to its own disjoint set of cores, packed so
+#                that the sum of threads <= nproc (default thread list then: 4 8 16 32 + nproc;
+#                nproc runs alone).  Faster, but runs share memory bandwidth / page cache,
+#                so times can be pessimistic.  BENCH_NPROC overrides nproc (for testing).
 #
 # Every run is also checked: parsort output must be byte-identical to GNU sort.
 set -u
 P=$(readlink -f "${1:?usage: bench.sh PARSORT [SIZE_MB] [THREADS...]}")
 SIZE_MB=${2:-500}
 shift 2 2>/dev/null || shift $#
-NPROC=$(nproc)
-if [ $# -gt 0 ]; then THREADS="$*"; else
+NPROC=${BENCH_NPROC:-$(nproc)}
+CONC=${BENCH_CONCURRENT:-0}
+if [ $# -gt 0 ]; then THREADS="$*"
+elif [ "$CONC" = 1 ]; then
+    THREADS=""; for t in 4 8 16 32; do [ $t -lt "$NPROC" ] && THREADS="$THREADS $t"; done
+    THREADS="$THREADS $NPROC"
+else
     # MIN_THREADS: first thread count (default 1; 16 for SIZE_MB >= 1000 to keep big runs short)
     if [ "$SIZE_MB" -ge 1000 ]; then MIN_THREADS=${MIN_THREADS:-16}; else MIN_THREADS=${MIN_THREADS:-1}; fi
     [ "$MIN_THREADS" -gt "$NPROC" ] && MIN_THREADS=$NPROC
@@ -26,6 +37,7 @@ KINDS=${KINDS:-"random20 numeric urls zipf"}
 LOCALES=${LOCALES:-"C C.UTF-8"}
 REPEAT=${REPEAT:-3}
 OUT=${OUT:-bench-results.csv}
+PHASES=${PHASES:-${OUT%.csv}-phases.txt}   # full PARSORT_VERBOSE=2 phase trees per run
 mkdir -p "$DATADIR"
 # The script's own arithmetic/printf must not depend on the user's locale
 # (e.g. Danish decimal comma).  Every measured run sets LC_ALL explicitly.
@@ -88,7 +100,54 @@ echo "machine: $MACHINE"
 GITV=$(cd "$HERE" && git log -1 --format='%h %cd' --date=format:%Y-%m-%dT%H:%M 2>/dev/null)$(cd "$HERE" && git diff --quiet 2>/dev/null || echo ' +dirty')
 echo "# machine: $MACHINE" > "$OUT"
 echo "# version: parsort git ${GITV:-unknown}; $("$P" --version 2>&1 | head -1); binary $(date -r "$P" +%Y-%m-%dT%H:%M); ref $("$SORT" --version | head -1); size ${SIZE_MB}MB; repeat $REPEAT; date $(date +%Y-%m-%dT%H:%M)" >> "$OUT"
-echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling,engine,read_s,sort_s,write_s,io_only_s,cat_s,runs_s" >> "$OUT"
+if [ "$CONC" = 1 ]; then
+    echo "# NOTE: BENCH_CONCURRENT=1 - thread counts were measured at the same time on disjoint pinned cores (shared memory bandwidth/page cache: times may be pessimistic)" >> "$OUT"
+fi
+echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling,engine,read_s,sort_s,write_s,io_only_s,cat_s,runs_s,serial_s,unaccounted_s,cpu_s,minflt,cpus" >> "$OUT"
+{ echo "# machine: $MACHINE"; echo "# parsort git ${GITV:-unknown}; $("$P" --version 2>&1 | head -1)"; } > "$PHASES"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/parsort-bench.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+# CPU ids ordered by NUMA node (so that a contiguous slice stays within a node
+# whenever it fits).  With BENCH_NPROC larger than the real CPU count the ids wrap.
+mapfile -t CPUS < <(lscpu -p=cpu,node 2>/dev/null | grep -v '^#' | sort -t, -k2,2n -k1,1n | cut -d, -f1)
+[ ${#CPUS[@]} -eq 0 ] && mapfile -t CPUS < <(seq 0 $(( $(nproc) - 1 )))
+cpu_slice() {   # cpu_slice START COUNT -> "a,b,c"
+    local i out=""
+    for ((i = $1; i < $1 + $2; i++)); do out="$out${out:+,}${CPUS[$((i % ${#CPUS[@]}))]}"; done
+    echo "$out"
+}
+
+# measure KIND LOC ARGS TH FILE CPULIST RESULTFILE: all timings for one thread count
+measure() {
+    local kind=$1 loc=$2 a=$3 th=$4 f=$5 cpus=$6 res=$7
+    local pin=""
+    [ -n "$cpus" ] && command -v taskset >/dev/null 2>&1 && pin="taskset -c $cpus"
+    local tp tg tio truns full ph sm eng rd so wr ser una cpu mf
+    # shellcheck disable=SC2086
+    tp=$(best_time env LC_ALL=$loc $pin "$P" $a --parallel=$th "$f")
+    # shellcheck disable=SC2086
+    tg=$(best_time env LC_ALL=$loc $pin "$SORT" $a --parallel=$th "$f")
+    # shellcheck disable=SC2086
+    tio=$(best_time env PARSORT_ENGINE=none LC_ALL=$loc $pin "$P" $a --parallel=$th "$f")
+    # shellcheck disable=SC2086
+    truns=$(best_time env PARSORT_PSS=runs LC_ALL=$loc $pin "$P" $a --parallel=$th "$f")
+    # shellcheck disable=SC2086
+    full=$(env PARSORT_VERBOSE=2 LC_ALL=$loc $pin "$P" $a --parallel=$th "$f" 2>&1 >/dev/null)
+    { echo; echo "=== $kind $loc ${a:-(none)} P=$th cpus=${cpus:-any}"; echo "$full"; } > "$res.phases"
+    ph=$(echo "$full" | grep 'engine=' | tail -1)
+    sm=$(echo "$full" | grep 'serial_wall=' | tail -1)
+    eng=$(echo "$ph" | sed -n 's/.*engine=\([^ ]*\).*/\1/p')
+    rd=$(echo "$ph" | sed -n 's/.*read=\([0-9.]*\)s.*/\1/p')
+    so=$(echo "$ph" | sed -n 's/.*sort=\([0-9.]*\)s.*/\1/p')
+    wr=$(echo "$ph" | sed -n 's/.*write=\([0-9.]*\)s.*/\1/p')
+    ser=$(echo "$sm" | sed -n 's/.*serial_wall=\([0-9.]*\).*/\1/p')
+    una=$(echo "$sm" | sed -n 's/.*unaccounted=\([-0-9.]*\).*/\1/p')
+    cpu=$(echo "$sm" | sed -n 's/.* cpu=\([0-9.]*\).*/\1/p')
+    mf=$(echo "$sm" | sed -n 's/.*minflt=\([0-9]*\).*/\1/p')
+    echo "$tp|$tg|$eng|$rd|$so|$wr|$tio|$truns|$ser|$una|$cpu|$mf|${cpus//,/ }" > "$res"
+}
+
 for kind in $KINDS; do
     f="$DATADIR/$kind-${SIZE_MB}M-v2.txt"
     if [ ! -s "$f" ]; then
@@ -99,32 +158,45 @@ for kind in $KINDS; do
     tcat=$(best_time cat "$f")
     for loc in $LOCALES; do
         a="$(args_for "$kind")${MEM:+ -S $MEM}"
-        # correctness check once per data set/locale
-        # shellcheck disable=SC2086
-        if ! cmp -s <(LC_ALL=$loc "$P" $a "$f") <(LC_ALL=$loc "$SORT" $a "$f"); then
-            echo "MISMATCH: $kind $loc $a"; fi
+        # correctness check once per data set/locale (in the background in concurrent mode)
+        check() {
+            # shellcheck disable=SC2086
+            if ! cmp -s <(LC_ALL=$loc "$P" $a "$f") <(LC_ALL=$loc "$SORT" $a "$f"); then
+                echo "MISMATCH: $kind $loc $a"; fi
+        }
+        if [ "$CONC" = 1 ]; then
+            # jobs packed into batches with sum(threads) <= NPROC, each on its own cores
+            check &
+            batch=(); used=0
+            run_batch() {
+                local start=0 th
+                for th in "${batch[@]}"; do
+                    measure "$kind" "$loc" "$a" "$th" "$f" "$(cpu_slice $start "$th")" "$WORK/r.$th" &
+                    start=$((start + th))
+                done
+                wait
+                batch=(); used=0
+            }
+            for th in $THREADS; do
+                if [ $((used + th)) -gt "$NPROC" ]; then run_batch; fi
+                batch+=("$th"); used=$((used + th))
+            done
+            [ ${#batch[@]} -gt 0 ] && run_batch
+            wait
+        else
+            check
+            for th in $THREADS; do measure "$kind" "$loc" "$a" "$th" "$f" "" "$WORK/r.$th"; done
+        fi
         t1=""
         for th in $THREADS; do
-            # shellcheck disable=SC2086
-            tp=$(best_time env LC_ALL=$loc "$P" $a --parallel=$th "$f")
-            # shellcheck disable=SC2086
-            tg=$(best_time env LC_ALL=$loc "$SORT" $a --parallel=$th "$f")
+            IFS='|' read -r tp tg eng rd so wr tio truns ser una cpu mf cpus < "$WORK/r.$th"
+            cat "$WORK/r.$th.phases" >> "$PHASES"
             [ -z "$t1" ] && t1=$tp
-            # shellcheck disable=SC2086
-            tio=$(best_time env PARSORT_ENGINE=none LC_ALL=$loc "$P" $a --parallel=$th "$f")
-            # shellcheck disable=SC2086
-            truns=$(best_time env PARSORT_PSS=runs LC_ALL=$loc "$P" $a --parallel=$th "$f")
-            # shellcheck disable=SC2086
-            ph=$(env PARSORT_VERBOSE=1 LC_ALL=$loc "$P" $a --parallel=$th "$f" 2>&1 >/dev/null | grep 'engine=' | tail -1)
-            eng=$(echo "$ph" | sed -n 's/.*engine=\([^ ]*\).*/\1/p')
-            rd=$(echo "$ph" | sed -n 's/.*read=\([0-9.]*\)s.*/\1/p')
-            so=$(echo "$ph" | sed -n 's/.*sort=\([0-9.]*\)s.*/\1/p')
-            wr=$(echo "$ph" | sed -n 's/.*write=\([0-9.]*\)s.*/\1/p')
             sp=$(echo "scale=2; $tg / $tp" | bc); sc=$(echo "scale=2; $t1 / $tp" | bc)
-            printf '%-9s %-8s %-12s P=%-3s parsort=%7ss gnu=%7ss vs-gnu=%5sx scaling=%5sx  [%s read=%s sort=%s write=%s io-only=%s cat=%s runs=%s]\n' \
-                "$kind" "$loc" "${a:-(none)}" "$th" "$tp" "$tg" "$sp" "$sc" "$eng" "$rd" "$so" "$wr" "$tio" "$tcat" "$truns"
-            echo "$kind,$loc,$a,$th,$tp,$tg,$sp,$sc,$eng,$rd,$so,$wr,$tio,$tcat,$truns" >> "$OUT"
+            printf '%-9s %-8s %-12s P=%-3s parsort=%7ss gnu=%7ss vs-gnu=%5sx scaling=%5sx  [%s read=%s sort=%s write=%s io-only=%s cat=%s runs=%s serial=%s]\n' \
+                "$kind" "$loc" "${a:-(none)}" "$th" "$tp" "$tg" "$sp" "$sc" "$eng" "$rd" "$so" "$wr" "$tio" "$tcat" "$truns" "$ser"
+            echo "$kind,$loc,\"$a\",$th,$tp,$tg,$sp,$sc,$eng,$rd,$so,$wr,$tio,$tcat,$truns,$ser,$una,$cpu,$mf,$cpus" >> "$OUT"
         done
     done
 done
-echo "results written to $OUT"
+echo "results written to $OUT and $PHASES (please upload both)"

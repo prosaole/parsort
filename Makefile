@@ -10,7 +10,7 @@ TESTMODE ?= full
 BENCH_MB ?= 50
 MEM      ?=
 
-.PHONY: test-scaling upload debug-info all test test-quick test-locales locales bench clean
+.PHONY: bench-fast test-scaling upload debug-info all test test-quick test-locales locales bench clean
 
 # Locales compiled privately with localedef (no root needed), used via LOCPATH.
 LOCDIR   := $(CURDIR)/$(BUILD)/locale
@@ -43,6 +43,9 @@ test-locales: all locales
 
 debug-info: all
 	scripts/debug-info.sh $(PARSORT)
+
+bench-fast: all
+	BENCH_CONCURRENT=1 MEM=$(MEM) bench/bench.sh $(PARSORT) $(BENCH_MB)
 
 bench: all
 	MEM=$(MEM) bench/bench.sh $(PARSORT) $(BENCH_MB)
