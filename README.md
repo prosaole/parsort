@@ -7,7 +7,7 @@ make            # build (CMake, Release) -> ./parsort
 make test       # full differential test vs. GNU sort (C, C.UTF-8 + installed da_DK/en_US UTF-8)
 make test-quick # faster subset
 make upload     # make debug-info + push the tarball to branch debug-uploads
-make bench      # benchmark -> bench-results.csv
+make bench      # benchmark (default 50 MB; BENCH_MB=500, MEM=64M forces -S 64M on both) -> bench-results.csv
 ```
 
 `parsort` skal blive et sorteringsværktøj, der giver samme output som GNU `sort`, byte for byte,

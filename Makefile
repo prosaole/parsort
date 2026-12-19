@@ -7,7 +7,8 @@ PARSORT  := $(BUILD)/parsort
 # Test C, C.UTF-8 and any da_DK / en_US UTF-8 locales installed on this machine.
 LOCALES  ?= $(shell { echo C; echo C.UTF-8; locale -a 2>/dev/null | grep -iE '^(da_DK|en_US)\.utf-?8$$'; } | paste -sd, -)
 TESTMODE ?= full
-BENCH_MB ?= 500
+BENCH_MB ?= 50
+MEM      ?=
 
 .PHONY: upload debug-info all test test-quick test-locales locales bench clean
 
@@ -39,7 +40,7 @@ debug-info: all
 	scripts/debug-info.sh $(PARSORT)
 
 bench: all
-	bench/bench.sh $(PARSORT) $(BENCH_MB)
+	MEM=$(MEM) bench/bench.sh $(PARSORT) $(BENCH_MB)
 
 clean:
 	rm -rf $(BUILD) parsort

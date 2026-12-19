@@ -4,7 +4,7 @@
 # Usage: bench/bench.sh PATH/TO/parsort [SIZE_MB] [THREADS...]
 #   SIZE_MB  size of each generated data set (default 500)
 #   THREADS  thread counts to test (default: 1 2 4 ... nproc)
-# Environment: DATADIR (default ${TMPDIR:-/tmp}/parsort-bench), KINDS, LOCALES,
+# Environment: MEM (e.g. 64M: pass -S MEM to both sorts), DATADIR (default ${TMPDIR:-/tmp}/parsort-bench), KINDS, LOCALES,
 #              REPEAT (best of N, default 3), OUT (CSV file, default bench-results.csv)
 #
 # Every run is also checked: parsort output must be byte-identical to GNU sort.
@@ -61,7 +61,7 @@ for kind in $KINDS; do
     fi
     cat "$f" > /dev/null   # warm page cache
     for loc in $LOCALES; do
-        a=$(args_for "$kind")
+        a="$(args_for "$kind")${MEM:+ -S $MEM}"
         # correctness check once per data set/locale
         # shellcheck disable=SC2086
         if ! cmp -s <(LC_ALL=$loc "$P" $a "$f") <(LC_ALL=$loc "$SORT" $a "$f"); then
