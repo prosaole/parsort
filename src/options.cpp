@@ -390,7 +390,7 @@ Options parse_options(int argc, char** argv) {
             print_help();
             break;
         case VERSION_OPTION:
-            printf("parsort (GNU sort compatible) 0.1\n");
+            printf("parsort (GNU sort compatible) 0.1 (git %s)\n", PARSORT_GIT);
             exit(0);
         default:
             usage_hint();

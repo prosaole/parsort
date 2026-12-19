@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.13)
 project(parsort C CXX)
+execute_process(COMMAND git describe --always --dirty --abbrev=10
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} OUTPUT_VARIABLE PARSORT_GIT
+  OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT PARSORT_GIT)
+  set(PARSORT_GIT unknown)
+endif()
+add_compile_definitions(PARSORT_GIT="${PARSORT_GIT}")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

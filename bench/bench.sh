@@ -61,7 +61,9 @@ echo "machine: $MACHINE"
 #  cat_s               cat FILE > /dev/null (raw read from page cache, single thread)
 #  runs_s              parsort with PARSORT_PSS=runs (P sequential string sorts + parallel merge)
 #                      instead of the default pS5 - to decide which strategy to use
+GITV=$(cd "$HERE" && git log -1 --format='%h %cd' --date=format:%Y-%m-%dT%H:%M 2>/dev/null)$(cd "$HERE" && git diff --quiet 2>/dev/null || echo ' +dirty')
 echo "# machine: $MACHINE" > "$OUT"
+echo "# version: parsort git ${GITV:-unknown}; $("$P" --version 2>&1 | head -1); binary $(date -r "$P" +%Y-%m-%dT%H:%M); ref $("$SORT" --version | head -1); size ${SIZE_MB}MB; repeat $REPEAT; date $(date +%Y-%m-%dT%H:%M)" >> "$OUT"
 echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling,engine,read_s,sort_s,write_s,io_only_s,cat_s,runs_s" >> "$OUT"
 for kind in $KINDS; do
     f="$DATADIR/$kind-${SIZE_MB}M.txt"
