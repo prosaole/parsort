@@ -6,6 +6,7 @@
 make            # build (CMake, Release) -> ./parsort
 make test       # full differential test vs. GNU sort (C, C.UTF-8 + installed da_DK/en_US UTF-8)
 make test-quick # faster subset
+make upload     # make debug-info + push the tarball to branch debug-uploads
 make bench      # benchmark -> bench-results.csv
 ```
 

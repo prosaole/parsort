@@ -9,7 +9,7 @@ LOCALES  ?= $(shell { echo C; echo C.UTF-8; locale -a 2>/dev/null | grep -iE '^(
 TESTMODE ?= full
 BENCH_MB ?= 500
 
-.PHONY: debug-info all test test-quick test-locales locales bench clean
+.PHONY: upload debug-info all test test-quick test-locales locales bench clean
 
 # Locales compiled privately with localedef (no root needed), used via LOCPATH.
 LOCDIR   := $(CURDIR)/$(BUILD)/locale
@@ -43,3 +43,7 @@ bench: all
 
 clean:
 	rm -rf $(BUILD) parsort
+
+# Build debug info and upload it to branch debug-uploads on origin (needs push access)
+upload: debug-info
+	scripts/upload.sh
