@@ -18,6 +18,8 @@ private:
     std::vector<int> fds_;
     size_t fi_ = 0;
     std::vector<char> carry_;
+    std::vector<int64_t> pos_;    // regular files: offset of the first unconsumed byte (-1: use read())
+    std::vector<int64_t> size_;
 };
 
 void read_inputs_pipelined(const std::vector<std::string>& files, InputData& in, int P);

@@ -34,6 +34,21 @@ flere tråde samtidig (hver med sin egen kompressor, inden for fd-budgettet). I 
 (og dekomprimeres) næste bucket, mens den aktuelle sorteres og skrives. Tmp-I/O er stadig kun
 sekventiel, og filerne unlinkes med det samme.
 
+C.UTF-8: ved opstart testes det, om `strcoll()` giver samme orden som byte-sammenligning (prober
+med ASCII, alle enkeltbytes, ugyldig UTF-8, surrogater, overlange former og høje kodepunkter). I så
+fald (glibc's C.UTF-8) bruges C-lokalets hurtige stier (zero-copy, memcmp-nøgler uden `strxfrm` og
+strcoll-verifikation). `--debug` nævner stadig lokalets navn som GNU. `PARSORT_COLLATE_BYTES=0`
+slår det fra.
+
+Indlæsning: for almindelige filer læser arbejdertrådene selv blokkene med `pread()` parallelt; den
+serielle del er kun at sætte den overskydende delvise linje foran næste blok og finde sidste
+linjeskift. Linjeopdeling sker i ét SIMD-gennemløb (AVX2 med runtime-valg, ellers SSE2/memchr;
+`PARSORT_SCAN=avx2|sse2|memchr`). `PARSORT_READ=serial` giver den gamle `read()`-tråd.
+
+Bench skriver output til en rigtig fil i `DATADIR` (slettes efter hver kørsel) og måler både
+`> fil`, `-o fil` og `| cat > fil` (kolonnerne `parsort_s`, `parsort_o_file_s`, `parsort_pipe_s`);
+fasetræerne for alle tre ligger i `bench-results-phases.txt`.
+
 Uden git (GitHubs tarball, eller git < 2.29, som ikke kan klone repoets SHA-256-objekter) kan der
 stadig bygges og testes: versionen tages fra `VERSION`, som `git archive` udfylder med commit-hash.
 `make upload` kræver en `git clone` med git ≥ 2.29; ellers uploades filen fra `make debug-info` i

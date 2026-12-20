@@ -105,8 +105,8 @@ static inline int _GL_ATTRIBUTE_PURE
 numcompare (char const *a, char const *b,
             int decimal_point, int thousands_sep)
 {
-  char tmpa = *a;
-  char tmpb = *b;
+  unsigned char tmpa = *a;   /* unsigned like gnulib today: 0x80 == CHAR_MAX+1 == "no separator" */
+  unsigned char tmpb = *b;
   int tmp;
   size_t log_a;
   size_t log_b;

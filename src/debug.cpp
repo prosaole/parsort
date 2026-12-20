@@ -142,7 +142,7 @@ static void warn(const std::string& msg) { fprintf(stderr, "%s: %s\n", program_n
 
 void debug_warnings(const KeyField& gkey, bool gkey_only) {
     const char* lc = setlocale(LC_COLLATE, nullptr);
-    if (g_cfg.hard_LC_COLLATE)
+    if (g_cfg.hard_LC_COLLATE || g_cfg.collate_is_bytes)
         warn("text ordering performed using " + q(lc ? lc : "") + " sorting rules");
     else
         warn("text ordering performed using simple byte comparison");

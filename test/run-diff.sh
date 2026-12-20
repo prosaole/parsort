@@ -232,6 +232,44 @@ for ex in "-S 1K" "-S 1K -u" "-S 1K -r -s -k1,1"; do
     p=$(TMPDIR="$EXT_TMP" LC_ALL=C "$P" $ex "$T/long.in" "$T/empty.in" "$T/nonl.in" | md5sum)
     [ "$g" = "$p" ] && ok || bad "long lines/empty/no-newline files ($ex)"
 done
+# many equal lines + small -S: equality buckets, duplicate sample values
+python3 -I -c 'import sys,random; r=random.Random(5); sys.stdout.write("".join(r.choice(["abc","abc","abc","x","abd","",""]+[str(i)]) + "\n" for i in range(60000)))' > "$T/dup.in"
+for ex in "-S 1K" "-S 16K" "-S 64K -u" "-S 16K -r" "-S 16K -k1,1n -s" "-S 16K --compress-program=gzip"; do
+    # shellcheck disable=SC2086
+    g=$(LC_ALL=C "$SORT" $ex "$T/dup.in" | md5sum)
+    # shellcheck disable=SC2086
+    p=$(TMPDIR="$EXT_TMP" LC_ALL=C tmo "$STEP_TIMEOUT" "$P" $ex "$T/dup.in" | md5sum)
+    [ "$g" = "$p" ] && ok || bad "many equal lines, external ($ex)"
+done
+
+# C.UTF-8 (byte-order fast path when strcoll == byte order): invalid UTF-8,
+# high code points, NUL bytes, case/dictionary/ignore options
+if LC_ALL=C.UTF-8 locale >/dev/null 2>&1 && [ "$(LC_ALL=C.UTF-8 locale charmap 2>/dev/null)" = UTF-8 ]; then
+    python3 -I -c '
+import sys, random
+r = random.Random(7)
+atoms = [b"a", b"A", b"z", b"Z", b"1", b"10", b" ", b"\t", b"-", b".", b"\xc3\xa6", b"\xc3\x86", b"\xc3\xa5",
+         b"\xe2\x82\xac", b"\xf0\x9f\x98\x80", b"\xf4\x8f\xbf\xbf", b"\x80", b"\xff", b"\xc3", b"\xed\xa0\x80",
+         b"\xc0\x80", b"\x00", b"\xef\xbf\xbd", b"a\xcc\x81"]
+out = []
+for i in range(4000):
+    out.append(b"".join(r.choice(atoms) for _ in range(r.randint(0, 6))) + b"\n")
+sys.stdout.buffer.write(b"".join(out))' > "$T/utf.in"
+    for ex in "" "-r" "-u" "-f" "-d" "-i" "-b" "-k2" "-t a -k2,2" "-f -u" "-s -k1,1" "-n" "-S 4K" "-S 4K -u" "-z"; do
+        # shellcheck disable=SC2086
+        g=$(LC_ALL=C.UTF-8 "$SORT" $ex "$T/utf.in" 2>&1 | od -An -tx1 | md5sum)
+        # shellcheck disable=SC2086
+        p=$(TMPDIR="$EXT_TMP" LC_ALL=C.UTF-8 tmo "$STEP_TIMEOUT" "$P" $ex "$T/utf.in" 2>&1 | od -An -tx1 | md5sum)
+        [ "$g" = "$p" ] && ok || bad "C.UTF-8 invalid/multibyte input ($ex)"
+        # shellcheck disable=SC2086
+        p=$(PARSORT_COLLATE_BYTES=0 LC_ALL=C.UTF-8 tmo "$STEP_TIMEOUT" "$P" $ex "$T/utf.in" 2>&1 | od -An -tx1 | md5sum)
+        [ "$g" = "$p" ] && ok || bad "C.UTF-8 via strcoll path ($ex)"
+    done
+    g=$(LC_ALL=C.UTF-8 "$SORT" --debug "$T/utf.in" 2>/dev/null | md5sum)
+    p=$(LC_ALL=C.UTF-8 "$P" --debug "$T/utf.in" 2>/dev/null | md5sum)
+    [ "$g" = "$p" ] && ok || bad "C.UTF-8 --debug"
+fi
+
 g=$(LC_ALL=C "$SORT" "$T/sig.in" | md5sum)
 for u in 20 64; do
     for cp in "" "--compress-program=$HERE/compress-cat.sh"; do

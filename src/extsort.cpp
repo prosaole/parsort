@@ -293,9 +293,11 @@ static void make_splitters(std::vector<std::string>& sample, size_t max_spl, std
     std::stable_sort(L.begin(), L.end(), [](const Line& a, const Line& b) { return compare(a, b) < 0; });
     size_t n = L.size(), nb = std::min(max_spl + 1, n);
     spl.clear();
+    const Line* prev = nullptr;   // splitters must be distinct (compare != 0)
     for (size_t i = 1; i < nb; ++i) {
         const Line& c = L[i * n / nb];
-        if (!spl.empty() && compare(spl.back().line, c) == 0) continue;
+        if (prev && compare(*prev, c) == 0) continue;
+        prev = &c;
         spl.push_back(Splitter{std::string(c.text, c.len), Line{}});
     }
     if (spl.empty() && n > 0) spl.push_back(Splitter{std::string(L[n / 2].text, L[n / 2].len), Line{}});
@@ -607,6 +609,12 @@ void sort_files(const Options& opt, int P) {
     }
     if (verbose)
         fprintf(stderr, "parsort: external runs=%zu buckets=%zu chunk=%zu\n", runs, buckets.size(), chunk);
+    if (getenv("PARSORT_DEBUG_BUCKETS"))
+        for (size_t k = 0; k < buckets.size(); ++k) {
+            size_t lines = 0;
+            for (auto& p : buckets[k].pieces) lines += p.lines;
+            fprintf(stderr, "bucket %zu: pieces=%zu bytes=%zu lines=%zu\n", k, buckets[k].pieces.size(), buckets[k].bytes, lines);
+        }
     ph_p1.end();
     // phase 2: buckets in order
     PhaseScope ph_p2("external phase 2 (buckets -> output)");

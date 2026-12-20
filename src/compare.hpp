@@ -52,7 +52,7 @@ template <typename T> using fvec = std::vector<T, default_init_alloc<T>>;
 
 
 constexpr int TAB_DEFAULT = 256;          // CHAR_MAX+1 style sentinel: "no -t"
-constexpr int NON_CHAR = 256;             // no thousands separator
+constexpr int NON_CHAR = 128;             // no thousands separator: CHAR_MAX + 1 like GNU (so byte 0x80 acts as one, exactly as in GNU sort)
 
 struct KeyField {
     size_t sword = 0;        // zero-origin first field (SIZE_MAX: line start)
@@ -77,6 +77,7 @@ struct Config {
     bool stable = false;
     bool reverse = false;           // global -r (gkey.reverse)
     bool hard_LC_COLLATE = false;
+    bool collate_is_bytes = false;   // locale whose strcoll == byte order (C.UTF-8): hard_LC_COLLATE cleared
     bool hard_LC_TIME = false;
     int decimal_point = '.';
     int thousands_sep = NON_CHAR;

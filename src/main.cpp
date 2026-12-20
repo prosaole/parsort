@@ -31,6 +31,45 @@ static bool hard_locale(int category) {
     return name && !(strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0);
 }
 
+// Does strcoll() order exactly like strcmp() (byte order) in this locale?
+// glibc's C.UTF-8 collates by code point, which equals byte order for valid
+// UTF-8.  Probe it with ASCII, every single byte, invalid UTF-8 (lone
+// continuation bytes, overlong forms, surrogates, > U+10FFFF), and valid
+// sequences of all lengths, as single strings and as prefixes/suffixes.
+// Only if every pair agrees in sign is the byte-order fast path used.
+static bool strcoll_is_bytes() {
+    const char* e = getenv("PARSORT_COLLATE_BYTES");
+    if (e && !strcmp(e, "0")) return false;
+    std::vector<std::string> atoms;
+    for (int c = 1; c < 256; ++c) atoms.push_back(std::string(1, (char)c));
+    const char* seqs[] = {"\xc2\x80", "\xc3\xa6", "\xc3\x86", "\xc3\xa5", "\xdf\xbf", "\xe0\xa0\x80",
+                          "\xe2\x82\xac", "\xef\xbf\xbd", "\xef\xbf\xbf", "\xf0\x90\x80\x80",
+                          "\xf0\x9f\x98\x80", "\xf4\x8f\xbf\xbf", "\xf4\x90\x80\x80", "\xed\xa0\x80",
+                          "\xed\xbf\xbf", "\xc0\x80", "\xc1\xbf", "\xe0\x80\x80", "\xf8\x88\x80\x80\x80",
+                          "\xc3", "\xe2\x82", "\xf0\x9f\x98", "\x80\x80", "\xfe\xff", "a\xcc\x81",
+                          "\xc3\xa1", "A", "a", "B", "b", "Z", "z", " a", "a ", "-", "a-b", "ab", "a b", "1", "10", "9"};
+    for (const char* s : seqs) atoms.push_back(s);
+    std::vector<std::string> probes = atoms;
+    const char* mix[] = {"a", "A", "\xc3\xa6", "\x80", "\xc3", "\xf0\x9f\x98\x80", " ", "z"};
+    for (const char* x : mix)
+        for (const auto& y : atoms) { probes.push_back(x + y); probes.push_back(y + x); }
+    auto agree = [](const std::string& a, const std::string& b) {
+        int c = strcoll(a.c_str(), b.c_str()), m = strcmp(a.c_str(), b.c_str());
+        return (c > 0) == (m > 0) && (c < 0) == (m < 0);
+    };
+    // adjacent pairs in byte order (strcoll is a total order) + every probe vs every atom
+    std::vector<std::string> sorted = probes;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 1; i < sorted.size(); ++i)
+        if (!agree(sorted[i - 1], sorted[i])) return false;
+    for (const auto& a : probes)
+        for (const auto& b : atoms) {
+            int c = strcoll(a.c_str(), b.c_str()), m = strcmp(a.c_str(), b.c_str());
+            if ((c > 0) != (m > 0) || (c < 0) != (m < 0)) return false;
+        }
+    return true;
+}
+
 static void init_locale_numbers() {
     struct lconv const* locale = localeconv();
     int dp = (unsigned char)locale->decimal_point[0];
@@ -66,6 +105,10 @@ int main(int argc, char** argv) {
     set_program_name(argv[0]);
     setlocale(LC_ALL, "");
     g_cfg.hard_LC_COLLATE = hard_locale(LC_COLLATE);
+    if (g_cfg.hard_LC_COLLATE && strcoll_is_bytes()) {
+        g_cfg.hard_LC_COLLATE = false;   // byte order == locale order: zero-copy / memcmp keys
+        g_cfg.collate_is_bytes = true;
+    }
     g_cfg.hard_LC_TIME = hard_locale(LC_TIME);
     init_locale_numbers();
     inittables();

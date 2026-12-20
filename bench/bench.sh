@@ -77,10 +77,23 @@ gen_data() {
 }
 
 now() { date +%s.%N; }
-best_time() {   # best_time CMD... ; prints best wall time of REPEAT runs
+# run_out MODE OUTFILE CMD... : run CMD with its output going to a real file
+#   file: stdout redirected to OUTFILE   o: CMD -o OUTFILE (parallel pwrite)
+#   pipe: stdout | cat > OUTFILE         null: /dev/null
+run_out() {
+    local mode=$1 of=$2; shift 2
+    case $mode in
+        o)    "$@" -o "$of" 2>/dev/null ;;
+        pipe) "$@" 2>/dev/null | cat > "$of" ;;
+        null) "$@" > /dev/null 2>&1 ;;
+        *)    "$@" > "$of" 2>/dev/null ;;
+    esac
+    rm -f "$of"
+}
+best_time() {   # best_time CMD... ; prints best wall time of REPEAT runs (output: $BT_MODE to $BT_OUT)
     local best=999999 s e d
     for _ in $(seq "$REPEAT"); do
-        s=$(now); "$@" > /dev/null 2>&1; e=$(now)
+        s=$(now); run_out "${BT_MODE:-file}" "${BT_OUT:-/dev/null}" "$@"; e=$(now)
         d=$(echo "$e - $s" | bc)
         best=$(echo "if ($d < $best) $d else $best" | bc)
     done
@@ -91,6 +104,8 @@ args_for() { case $1 in numeric) echo "-t, -k2,2n";; *) echo "";; esac; }
 
 MACHINE="$(uname -srm), nproc=$NPROC, $(grep MemTotal /proc/meminfo | tr -s ' '), $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), physical cores: $(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l), loadavg: $(cut -d' ' -f1-3 /proc/loadavg), swap used: $(free -m | awk '/Swap/{print $3}') MB"
 echo "machine: $MACHINE"
+# Output: parsort_s and gnu_s write stdout to a real file (> FILE in DATADIR, deleted after
+# each run); parsort_o_file_s uses -o FILE (parallel pwrite), parsort_pipe_s uses | cat > FILE.
 # Columns:
 #  parsort_s/gnu_s     best wall time;  speedup_vs_gnu = gnu_s/parsort_s;  parsort_scaling = T(1)/T(P)
 #  engine,read_s,sort_s,write_s   parsort's own phase times (PARSORT_VERBOSE) for one extra run
@@ -109,7 +124,7 @@ echo "# version: parsort git ${GITV:-unknown}; $("$P" --version 2>&1 | head -1);
 if [ "$CONC" = 1 ]; then
     echo "# NOTE: BENCH_CONCURRENT=1 - thread counts were measured at the same time on disjoint pinned cores (shared memory bandwidth/page cache: times may be pessimistic)" >> "$OUT"
 fi
-echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling,engine,read_s,sort_s,write_s,io_only_s,cat_s,runs_s,serial_s,unaccounted_s,cpu_s,minflt,cpus" >> "$OUT"
+echo "kind,locale,args,threads,parsort_s,gnu_s,speedup_vs_gnu,parsort_scaling,engine,read_s,sort_s,write_s,io_only_s,cat_s,runs_s,serial_s,unaccounted_s,cpu_s,minflt,cpus,parsort_o_file_s,parsort_pipe_s" >> "$OUT"
 { echo "# machine: $MACHINE"; echo "# parsort git ${GITV:-unknown}; $("$P" --version 2>&1 | head -1)"; } > "$PHASES"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/parsort-bench.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -129,7 +144,9 @@ measure() {
     local kind=$1 loc=$2 a=$3 th=$4 f=$5 cpus=$6 res=$7
     local pin=""
     [ -n "$cpus" ] && command -v taskset >/dev/null 2>&1 && pin="taskset -c $cpus"
-    local tp tg tio truns full ph sm eng rd so wr ser una cpu mf
+    local tp tg tio truns full ph sm eng rd so wr ser una cpu mf to tpipe
+    # output goes to a real file in the data directory (deleted after each run)
+    local BT_OUT="$DATADIR/out.$th.$$" BT_MODE=file
     # shellcheck disable=SC2086
     tp=$(best_time env LC_ALL=$loc $pin "$P" $a --parallel=$th "$f")
     # shellcheck disable=SC2086
@@ -139,8 +156,18 @@ measure() {
     # shellcheck disable=SC2086
     truns=$(best_time env PARSORT_PSS=runs LC_ALL=$loc $pin "$P" $a --parallel=$th "$f")
     # shellcheck disable=SC2086
-    full=$(env PARSORT_VERBOSE=2 LC_ALL=$loc $pin "$P" $a --parallel=$th "$f" 2>&1 >/dev/null)
-    { echo; echo "=== $kind $loc ${a:-(none)} P=$th cpus=${cpus:-any}"; echo "$full"; } > "$res.phases"
+    to=$(BT_MODE=o best_time env LC_ALL=$loc $pin "$P" $a --parallel=$th "$f")
+    # shellcheck disable=SC2086
+    tpipe=$(BT_MODE=pipe best_time env LC_ALL=$loc $pin "$P" $a --parallel=$th "$f")
+    # shellcheck disable=SC2086
+    full=$(env PARSORT_VERBOSE=2 LC_ALL=$loc $pin "$P" $a --parallel=$th "$f" 2>&1 >"$BT_OUT"); rm -f "$BT_OUT"
+    # shellcheck disable=SC2086
+    fullo=$(env PARSORT_VERBOSE=2 LC_ALL=$loc $pin "$P" $a --parallel=$th -o "$BT_OUT" "$f" 2>&1); rm -f "$BT_OUT"
+    # shellcheck disable=SC2086
+    fullp=$( { env PARSORT_VERBOSE=2 LC_ALL=$loc $pin "$P" $a --parallel=$th "$f" | cat > "$BT_OUT"; } 2>&1 ); rm -f "$BT_OUT"
+    { echo; echo "=== $kind $loc ${a:-(none)} P=$th cpus=${cpus:-any} output: > file"; echo "$full"
+      echo; echo "=== $kind $loc ${a:-(none)} P=$th cpus=${cpus:-any} output: -o file"; echo "$fullo"
+      echo; echo "=== $kind $loc ${a:-(none)} P=$th cpus=${cpus:-any} output: | cat > file"; echo "$fullp"; } > "$res.phases"
     ph=$(echo "$full" | grep 'engine=' | tail -1)
     sm=$(echo "$full" | grep 'serial_wall=' | tail -1)
     eng=$(echo "$ph" | sed -n 's/.*engine=\([^ ]*\).*/\1/p')
@@ -151,7 +178,7 @@ measure() {
     una=$(echo "$sm" | sed -n 's/.*unaccounted=\([-0-9.]*\).*/\1/p')
     cpu=$(echo "$sm" | sed -n 's/.* cpu=\([0-9.]*\).*/\1/p')
     mf=$(echo "$sm" | sed -n 's/.*minflt=\([0-9]*\).*/\1/p')
-    echo "$tp|$tg|$eng|$rd|$so|$wr|$tio|$truns|$ser|$una|$cpu|$mf|${cpus//,/ }" > "$res"
+    echo "$tp|$tg|$eng|$rd|$so|$wr|$tio|$truns|$ser|$una|$cpu|$mf|${cpus//,/ }|$to|$tpipe" > "$res"
 }
 
 for kind in $KINDS; do
@@ -161,7 +188,7 @@ for kind in $KINDS; do
         gen_data "$kind" "$SIZE_MB" > "$f.tmp" && mv "$f.tmp" "$f"
     fi
     cat "$f" > /dev/null   # warm page cache
-    tcat=$(best_time cat "$f")
+    tcat=$(BT_MODE=null best_time cat "$f")
     for loc in $LOCALES; do
         a="$(args_for "$kind")${MEM:+ -S $MEM}${BENCH_COMPRESS:+ --compress-program=$BENCH_COMPRESS}"
         # correctness check once per data set/locale (in the background in concurrent mode)
@@ -195,13 +222,13 @@ for kind in $KINDS; do
         fi
         t1=""
         for th in $THREADS; do
-            IFS='|' read -r tp tg eng rd so wr tio truns ser una cpu mf cpus < "$WORK/r.$th"
+            IFS='|' read -r tp tg eng rd so wr tio truns ser una cpu mf cpus to tpipe < "$WORK/r.$th"
             cat "$WORK/r.$th.phases" >> "$PHASES"
             [ -z "$t1" ] && t1=$tp
             sp=$(echo "scale=2; $tg / $tp" | bc); sc=$(echo "scale=2; $t1 / $tp" | bc)
-            printf '%-9s %-8s %-12s P=%-3s parsort=%7ss gnu=%7ss vs-gnu=%5sx scaling=%5sx  [%s read=%s sort=%s write=%s io-only=%s cat=%s runs=%s serial=%s]\n' \
-                "$kind" "$loc" "${a:-(none)}" "$th" "$tp" "$tg" "$sp" "$sc" "$eng" "$rd" "$so" "$wr" "$tio" "$tcat" "$truns" "$ser"
-            echo "$kind,$loc,\"$a\",$th,$tp,$tg,$sp,$sc,$eng,$rd,$so,$wr,$tio,$tcat,$truns,$ser,$una,$cpu,$mf,$cpus" >> "$OUT"
+            printf '%-9s %-8s %-12s P=%-3s parsort=%7ss gnu=%7ss vs-gnu=%5sx scaling=%5sx  [%s read=%s sort=%s write=%s io-only=%s cat=%s runs=%s serial=%s -o=%s pipe=%s]\n' \
+                "$kind" "$loc" "${a:-(none)}" "$th" "$tp" "$tg" "$sp" "$sc" "$eng" "$rd" "$so" "$wr" "$tio" "$tcat" "$truns" "$ser" "$to" "$tpipe"
+            echo "$kind,$loc,\"$a\",$th,$tp,$tg,$sp,$sc,$eng,$rd,$so,$wr,$tio,$tcat,$truns,$ser,$una,$cpu,$mf,$cpus,$to,$tpipe" >> "$OUT"
         done
     done
 done

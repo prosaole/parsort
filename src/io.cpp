@@ -1,5 +1,6 @@
 // io.cpp - input reading and output writing (M0 reference implementation).
 #include "io.hpp"
+#include "linescan.hpp"
 #include "options.hpp"
 #include "debug.hpp"
 #include "phase.hpp"
@@ -108,11 +109,12 @@ void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
             }
         }
         first[t] = s;
-        size_t c = 0, p = s;
-        while (p < hi) {
-            const char* e = (const char*)memchr(base + p, eol, n - p);
-            ++c;
-            p = (size_t)(e - base) + 1;
+        // lines starting in [s, hi): count delimiters in [s, end of the line at hi)
+        size_t c = 0, end = hi;
+        if (s < hi) {
+            const char* e = (const char*)memchr(base + hi - 1, eol, n - (hi - 1));
+            end = e ? (size_t)(e - base) + 1 : n;
+            scan_lines(base + s, end - s, eol, [&](size_t, size_t) { ++c; });
         }
         count[t] = c;
         tt[t] = now_wall() - t0;
@@ -132,15 +134,22 @@ void split_lines(CharBuf& buf, LineVec& lines, int P, bool& has_nul) {
     for (int t = 0; t < P; ++t) {
         double t0 = now_wall();
         Line* out = lines.data() + old + off[t];
-        size_t p = first[t];
-        for (size_t c = 0; c < count[t]; ++c) {
-            char* e = (char*)memchr(base + p, eol, n - p);
-            if (eol != '\0' && memchr(base + p, '\0', e - (base + p))) nul_seen = true;
-            *e = '\0';
-            Line l{base + p, (size_t)(e - (base + p)), nullptr, nullptr};
-            init_line_keys(l);
-            out[c] = l;
-            p = (size_t)(e - base) + 1;
+        const size_t cnt = count[t];
+        if (cnt) {
+            char* b0 = base + first[t];
+            const bool keys = !g_cfg.keys.empty();
+            size_t c = 0;
+            // the span ends at the delimiter of this thread's last line
+            size_t span = (size_t)n - first[t];
+            if (t + 1 < P) span = std::min(span, first[t + 1] > first[t] ? first[t + 1] - first[t] : span);
+            bool nl = scan_lines(b0, span, eol, [&](size_t s, size_t e) {
+                if (c >= cnt) return;
+                b0[e] = '\0';
+                Line l{b0 + s, e - s, nullptr, nullptr};
+                if (keys) init_line_keys(l);
+                out[c++] = l;
+            });
+            if (nl) nul_seen = true;
         }
         tt[t] = now_wall() - t0;
     }
